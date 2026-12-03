@@ -59,7 +59,7 @@ cargo build --release --bin daozai
 | 剪贴板历史 | X11 选择区 | 没有历史协议，靠进程内记录 |
 | 系统通知 | `notify-send` | 由通知中心展示 |
 | 开机自启 | `~/.config/autostart/daozai.desktop` | 与桌面环境的标准做法一致 |
-| 单实例 | D-Bus 名字 `org.daozai.Island` | 第二个进程会把已有窗口叫出来 |
+| 单实例 | D-Bus 名字 `org.daozai.Island` | 第二个进程会把已有窗口叫出来；持有者挂死时自动清场重抢（见下） |
 | 配置目录 | `$XDG_CONFIG_HOME/daozai`（默认 `~/.config/daozai`） | 可用 `DAOZAI_DATA_DIR` 覆盖 |
 
 XKB 指示灯的实际位序是 **bit0=CapsLock、bit1=NumLock、bit2=ScrollLock**，与一些
@@ -105,4 +105,25 @@ import -window root -crop 1920x140+0+0 +repage /tmp/island.png
 xprop -id <窗口 id> _NET_WM_STATE WM_CLASS
 xwininfo -id <窗口 id> | head -20
 xrandr --listmonitors
+```
+
+### 托盘点了没反应
+
+先分清是哪一层的问题：
+
+- **图标在、菜单也在，但左键和菜单点击都没反应**：名字被一个挂死的旧实例扣着。
+  它的 D-Bus 连接没断，`org.daozai.Island` 和托盘注册都在，面板还能照着缓存的
+  布局画菜单，可它的界面线程已经不跑了——`Activate`、菜单 `Event` 全部石沉大海。
+  0.6.74 起有自愈：新实例抢名失败后会探活（两次、各 1.2 秒），无应答且 `/proc`
+  里核对到进程名还是岛仔，就 `kill -9` 清场再抢名。在这之前只能手动结束旧进程。
+- **菜单能弹出但个别项不生效**：用 gdbus 直接发事件对照，能答就是界面线程的
+  问题，不能答回到上一条。
+- **图标干脆不出现**：面板不支持 SNI，或岛仔启动时 `org.daozai.Island` 没抢到
+  且探活失败。`busctl --user` 看 `org.kde.StatusNotifierWatcher` 的
+  `RegisteredStatusNotifierItems` 里有没有 `org.daozai.Island/StatusNotifierItem`。
+
+```sh
+# 探活：挂死的实例连 Ping 都不答
+timeout 3 gdbus call --session --dest org.daozai.Island --object-path /Island \
+  --method org.daozai.Island.Ping
 ```

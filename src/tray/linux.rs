@@ -5,7 +5,8 @@
 //!   它要求进程在总线上**导出对象**并接收方法调用，`gdbus` 这类命令做不到，所以这里引 zbus；
 //! - 菜单用 `com.canonical.dbusmenu`，勾选态由 `sync()` 刷新后发 `LayoutUpdated`；
 //! - 单实例复用了同一个总线连接：抢占 `org.daozai.Island` 这个名字，
-//!   抢不到就说明已有实例，再由 `Activate` 方法把窗口叫出来，不需要额外的锁文件。
+//!   抢不到就探活——持有者应答则本进程退居二线，由 `Activate` 方法把窗口叫出来；
+//!   **持有者挂死则清场重抢**（见 `acquire`），不需要额外的锁文件。
 //!
 //! 和 Windows 的差异：
 //! - Windows 左右键都弹原生菜单；Linux 左键交给宿主唤出岛仔，右键菜单由宿主按 dbusmenu 绘制；
@@ -108,57 +109,131 @@ fn take_receiver() -> Receiver<Event> {
     })
 }
 
-/// 会话总线连接：抢到 `org.daozai.Island` 才算第一个实例。
+/// 探活与唤起的单次调用上限。zbus 4.4 的阻塞方法调用没有超时参数，
+/// 遇到挂死的对端会永久卡住，所以所有跨进程调用都得挪进 `call_timeout`。
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
+/// 挂死判定要连续两次无应答，防止系统卡顿把活实例误判成挂死。
+const PROBE_ATTEMPTS: usize = 2;
+
+/// 会话总线连接：占名策略见 `acquire`。
 static CONNECTION: OnceLock<Option<Connection>> = OnceLock::new();
 
 fn connection() -> Option<&'static Connection> {
-    CONNECTION
-        .get_or_init(|| {
-            let builder = zbus::blocking::connection::Builder::session().ok()?;
-            // 名字被占用时会在这里失败，正好当作单实例判断。
-            let builder = builder.name(BUS_NAME).ok()?;
-            builder.build().ok()
-        })
-        .as_ref()
+    CONNECTION.get_or_init(acquire).as_ref()
+}
+
+/// 把一次跨进程调用挪到线程里限时执行，到点放弃结果。
+/// 被放弃的线程随后自然结束（调用要么等到应答要么收到总线错误），只是
+/// 本次启动不再等它。
+fn call_timeout<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    limit: std::time::Duration,
+) -> Option<T> {
+    let (tx, rx) = channel();
+    let worker = std::thread::Builder::new().name("daozai-probe".into()).spawn(move || {
+        let _ = tx.send(job());
+    });
+    worker.ok()?;
+    rx.recv_timeout(limit).ok()
 }
 
 /// 抢单实例名；第二次启动会返回 false。
 ///
-/// 注意「没有总线」和「名字被占」必须区分开：没有会话总线的机器上
-/// 不能因为抢不到名字就判定已有实例，否则岛仔根本起不来（只是没有托盘）。
+/// 「没有总线」和「名字被占」必须区分开：没有会话总线的机器上不能因为
+/// 抢不到名字就判定已有实例，否则岛仔根本起不来（只是没有托盘）。
 pub fn single_instance() -> bool {
     if connection().is_some() {
         return true;
     }
-    if !session_bus_available() {
-        return true;
-    }
-    !instance_alive()
+    !session_bus_available()
 }
 
 fn session_bus_available() -> bool {
     Connection::session().is_ok()
 }
 
-/// 名字没抢到说明有进程占着，但占着不代表它还活着（可能是卡死的旧进程）。
-fn instance_alive() -> bool {
-    let Ok(conn) = Connection::session() else { return false };
-    let Ok(proxy) = zbus::blocking::Proxy::new(&conn, BUS_NAME, CONTROL_PATH, CONTROL_IFACE) else {
-        return false;
+/// 探活：持有者能答 `Ping` 才算活的。对象还没导出的实例答不了，
+/// 与旧行为（`instance_alive`）一致——那是启动竞态，本来就放行第二个实例。
+fn probe_holder() -> bool {
+    let attempt = || -> Option<()> {
+        let conn = Connection::session().ok()?;
+        let proxy = zbus::blocking::Proxy::new(&conn, BUS_NAME, CONTROL_PATH, CONTROL_IFACE).ok()?;
+        proxy.call::<_, _, bool>("Ping", &()).ok().map(|_| ())
     };
-    proxy.call::<_, _, bool>("Ping", &()).unwrap_or(false)
+    (0..PROBE_ATTEMPTS).all(|round| {
+        if round > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        attempt().is_some()
+    })
 }
 
-/// 把已有实例的窗口叫出来。宿主可能还在注册对象，给一小段重试窗口。
+/// 占名。
+///
+/// 快路径：名字空闲，`Builder::name` 一次到位。
+/// 慢路径：名字被占，先探活——应答说明是活着的旧实例，本进程退居二线；
+/// **不应答说明持有者挂死**。挂死实例的 D-Bus 连接还在，名字和托盘注册
+/// 都被它扣着：托盘图标看起来一切正常，左键与菜单调用却石沉大海，而无
+/// 超时的探活又会让新进程永久卡住。`ReplaceExisting` 救不了场——总线只
+/// 允许替换声明过 `AllowReplacement` 的持有者（实测返回 `Exists`）——所以
+/// 唯一的自愈手段是清场：核对进程名后杀掉挂死者，名字释放后重新抢。
+fn acquire() -> Option<Connection> {
+    let builder = zbus::blocking::connection::Builder::session().ok()?;
+    if let Ok(conn) = builder.name(BUS_NAME).and_then(|builder| builder.build()) {
+        return Some(conn);
+    }
+    if !call_timeout(probe_holder, CALL_TIMEOUT).unwrap_or(false) {
+        reap_stale_holder();
+        // 连接断开后名字才释放，释放是异步的，稍等再抢。
+        for _ in 0..10 {
+            let builder = zbus::blocking::connection::Builder::session().ok()?;
+            if let Ok(conn) = builder.name(BUS_NAME).and_then(|builder| builder.build()) {
+                return Some(conn);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    None
+}
+
+/// 挂死持有者的 PID。查的是总线守护进程（它永远健康），不需要超时。
+fn stale_holder_pid() -> Option<u32> {
+    let conn = Connection::session().ok()?;
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&conn).ok()?;
+    let name: zbus::names::BusName = BUS_NAME.try_into().ok()?;
+    let owner = dbus.get_name_owner(name).ok()?;
+    let owner: zbus::names::BusName = owner.as_str().try_into().ok()?;
+    dbus.get_connection_unix_process_id(owner).ok()
+}
+
+/// 清掉挂死的名字持有者。先从总线拿到它的 PID（见 `stale_holder_pid`），
+/// 再核对 `/proc` 里的进程名还是岛仔才动手——防止 PID 恰好被复用误伤别人。
+/// 核对不过就放弃：名字反正抢不过来，让启动流程走「已在运行」的提示，
+/// 至少不会误杀无关进程。
+fn reap_stale_holder() {
+    let Some(pid) = stale_holder_pid() else { return };
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    if comm.trim() != "daozai" {
+        return;
+    }
+    // 挂死进程可能停在 SIGSTOP 或卡在内核调用，SIGTERM 收不到，直接 SIGKILL。
+    let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+}
+
+/// 把已有实例的窗口叫出来。宿主可能还在注册对象，给一小段重试窗口；
+/// 每次调用限时，持有者挂死时也不至于把第二个进程卡住。
 pub fn activate_existing(calendar: bool) -> bool {
     for _ in 0..15 {
-        let attempt = (|| {
-            let conn = Connection::session().ok()?;
-            let proxy =
-                zbus::blocking::Proxy::new(&conn, BUS_NAME, CONTROL_PATH, CONTROL_IFACE).ok()?;
-            proxy.call::<_, _, ()>("Activate", &(calendar,)).ok()
-        })();
-        if attempt.is_some() {
+        let opened = call_timeout(
+            move || -> Option<()> {
+                let conn = Connection::session().ok()?;
+                let proxy =
+                    zbus::blocking::Proxy::new(&conn, BUS_NAME, CONTROL_PATH, CONTROL_IFACE).ok()?;
+                proxy.call::<_, _, ()>("Activate", &(calendar,)).ok()
+            },
+            CALL_TIMEOUT,
+        );
+        if opened.is_some() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -736,6 +811,26 @@ mod tests {
             Row::Item { toggle, .. } => Some(*toggle),
             Row::Separator { .. } => None,
         })
+    }
+
+    #[test]
+    fn call_timeout_returns_the_result_of_a_quick_job() {
+        let value = call_timeout(|| 42, std::time::Duration::from_secs(5));
+        assert_eq!(value, Some(42));
+    }
+
+    #[test]
+    fn call_timeout_gives_up_on_a_stuck_job() {
+        let started = std::time::Instant::now();
+        let value = call_timeout(
+            || {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                1
+            },
+            std::time::Duration::from_millis(120),
+        );
+        assert_eq!(value, None, "挂死的任务到点就该放弃");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "不能等满任务时长");
     }
 
     #[test]
