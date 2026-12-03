@@ -20,13 +20,41 @@ use x11rb::rust_connection::RustConnection;
 pub struct X11 {
     conn: RustConnection,
     root: Window,
+    format: PixelFormat,
+}
+
+/// 根窗口的像素格式：每像素多少位、字节序、三个颜色通道的掩码。
+///
+/// `GetImage` 回来的是裸字节，怎么拆开要看视觉类型的掩码——24 位屏通常
+/// 是 `0xFF0000/0xFF00/0xFF`，16 位屏是 565，10 位屏又是另一套。
+#[derive(Clone, Copy, Debug)]
+struct PixelFormat {
+    bits: u8,
+    lsb: bool,
+    masks: (u32, u32, u32),
 }
 
 impl X11 {
     pub fn connect() -> Option<Self> {
         let (conn, screen) = x11rb::connect(None).ok()?;
-        let root = conn.setup().roots.get(screen)?.root;
-        Some(Self { conn, root })
+        let (root, format) = {
+            let screen = conn.setup().roots.get(screen)?;
+            (screen.root, pixel_format(conn.setup(), screen)?)
+        };
+        Some(Self { conn, root, format })
+    }
+
+    /// 桌面上某个物理像素的颜色。光标底下的窗口哪怕不是自己的也能读——这是
+    /// `GetImage` 的语义，也是毛玻璃取样必须的。
+    pub fn pixel(&self, x: i32, y: i32) -> Option<[f32; 3]> {
+        let (Ok(x), Ok(y)) = (i16::try_from(x), i16::try_from(y)) else { return None };
+        let reply = self
+            .conn
+            .get_image(xproto::ImageFormat::Z_PIXMAP, self.root, x, y, 1, 1, !0)
+            .ok()?
+            .reply()
+            .ok()?;
+        decode_pixel(&reply.data, self.format)
     }
 
     /// 指针的根窗口坐标（即整块桌面的物理像素）。
@@ -289,6 +317,51 @@ impl X11 {
         }
         96
     }
+}
+
+/// 根窗口像素格式：每像素位数在 `Setup` 的 `pixmap_formats` 里按深度查，
+/// 通道掩码在同深度的视觉类型里查。
+fn pixel_format(setup: &xproto::Setup, screen: &xproto::Screen) -> Option<PixelFormat> {
+    let format = setup.pixmap_formats.iter().find(|f| f.depth == screen.root_depth)?;
+    let visual = screen
+        .allowed_depths
+        .iter()
+        .flat_map(|depth| depth.visuals.iter())
+        .find(|visual| visual.visual_id == screen.root_visual)?;
+    Some(PixelFormat {
+        bits: format.bits_per_pixel,
+        lsb: setup.image_byte_order == xproto::ImageOrder::LSB_FIRST,
+        masks: (visual.red_mask, visual.green_mask, visual.blue_mask),
+    })
+}
+
+/// 把 `GetImage` 回来的字节按掩码拆成三个 0~1 的通道值。
+fn decode_pixel(data: &[u8], format: PixelFormat) -> Option<[f32; 3]> {
+    let bytes = usize::from(format.bits / 8);
+    // 8 位伪彩的掩码是 0，解出来只会是全黑，不如直接说不认识。
+    if bytes == 0 || data.len() < bytes || format.masks == (0, 0, 0) {
+        return None;
+    }
+    let mut value = 0u64;
+    if format.lsb {
+        for byte in data[..bytes].iter().rev() {
+            value = (value << 8) | u64::from(*byte);
+        }
+    } else {
+        for byte in &data[..bytes] {
+            value = (value << 8) | u64::from(*byte);
+        }
+    }
+    let value = value as u32;
+    let channel = |mask: u32| {
+        if mask == 0 {
+            return 0.0;
+        }
+        let shift = mask.trailing_zeros();
+        let max = mask >> shift;
+        ((value & mask) >> shift) as f32 / max as f32
+    };
+    Some([channel(format.masks.0), channel(format.masks.1), channel(format.masks.2)])
 }
 
 /// 根窗口坐标里的一个矩形（物理像素）。
@@ -783,5 +856,46 @@ mod tests {
             );
         }
         assert!(!desktop.monitors.is_empty(), "至少应认出一块屏幕");
+    }
+
+    #[test]
+    fn decodes_pixels_through_the_visual_masks() {
+        // 24/32 位屏：内存里是 BGRA/X，掩码 R=0xFF0000、G=0xFF00、B=0xFF。
+        let bgra = PixelFormat { bits: 32, lsb: true, masks: (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) };
+        assert_eq!(decode_pixel(&[0, 0, 255, 0], bgra), Some([1.0, 0.0, 0.0]), "纯红");
+        assert_eq!(decode_pixel(&[255, 0, 0, 0], bgra), Some([0.0, 0.0, 1.0]), "纯蓝");
+        let gray = decode_pixel(&[0x40, 0x40, 0x40, 0], bgra).unwrap();
+        assert!((gray[0] - 0x40 as f32 / 255.0).abs() < 1e-6, "{gray:?}");
+        // 大端序的服务器（少见）按同样的掩码拆。
+        let be = PixelFormat { lsb: false, ..bgra };
+        assert_eq!(decode_pixel(&[0x00, 0xFF, 0x00, 0x00], be), Some([1.0, 0.0, 0.0]));
+        // 16 位 565：绿通道满值是 0x3F，不能按 255 归一。
+        let rgb565 = PixelFormat { bits: 16, lsb: true, masks: (0xF800, 0x07E0, 0x001F) };
+        assert_eq!(decode_pixel(&[0xE0, 0x07], rgb565), Some([0.0, 1.0, 0.0]), "纯绿");
+        assert_eq!(decode_pixel(&[0xFF, 0xFF], rgb565), Some([1.0, 1.0, 1.0]), "纯白");
+        // 数据不够或每像素不到三字节时放弃，不要返回半截颜色。
+        assert_eq!(decode_pixel(&[0x00], bgra), None);
+        assert_eq!(decode_pixel(&[0x00, 0x00, 0x00], bgra), None);
+    }
+
+    /// 真机取像素：和 `import` 抓的同一块画面比对，确认通道顺序没错。
+    #[test]
+    #[ignore = "需要 X 服务器，单独运行看真实像素"]
+    fn reads_a_live_screen_pixel() {
+        let x11 = X11::connect().expect("需要可用的 DISPLAY");
+        let desktop = super::desktop(0);
+        let monitor = desktop.monitors.first().expect("至少一块屏");
+        // 取岛体下方一点：那里一定在屏幕内，且通常压着壁纸。
+        let (x, y) = ((monitor.bounds.left + monitor.bounds.width() / 2), monitor.bounds.top + monitor.bounds.height() / 2);
+        let started = std::time::Instant::now();
+        let samples: Vec<_> = [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (2, 2), (-2, -2)]
+            .into_iter()
+            .map(|(dx, dy)| x11.pixel(x + dx, y + dy))
+            .collect();
+        println!("({x},{y}) 及邻域：{samples:?}，耗时 {:?}", started.elapsed());
+        let center = samples[0].expect("屏幕内应该读得到");
+        println!("center={center:?} 8bit={:?}", center.map(|c| (c * 255.0).round() as u8));
+        assert!(center.iter().all(|c| (0.0..=1.0).contains(c)));
+        assert!(samples.iter().all(Option::is_some), "屏幕内的邻域都要读得到");
     }
 }

@@ -92,7 +92,6 @@ mod resident_settings;
 mod resident_date;
 mod avoidance;
 mod focus_bar;
-#[cfg(windows)]
 pub mod backdrop;
 #[cfg(windows)]
 pub mod composition;

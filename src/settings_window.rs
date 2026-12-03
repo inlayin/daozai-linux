@@ -98,8 +98,21 @@ fn work_areas()->Vec<Area>{
     let mut areas:Vec<(bool,Area)>=Vec::new();unsafe{let _=EnumDisplayMonitors(None,None,Some(visit),LPARAM((&mut areas as *mut Vec<(bool,Area)>)as isize));}
     areas.sort_by_key(|(primary,_)|!*primary);areas.into_iter().map(|(_,area)|area).collect()
 }
+/// Linux：显示器划分与工作区来自 RandR + EWMH strut，和岛体用的是同一份数据，
+/// 这样设置窗口记住的位置在插拔屏幕、换缩放之后仍能贴合可用区域。
 #[cfg(not(windows))]
-fn work_areas()->Vec<Area>{Vec::new()}
+fn work_areas()->Vec<Area>{
+    let mut areas:Vec<(bool,Area)>=crate::display_layout::connected().into_iter().map(|display|{
+        let work=display.work;
+        (display.primary,Area{
+            rect:Rect::from_min_max(egui::pos2(work.left as f32,work.top as f32),egui::pos2(work.right as f32,work.bottom as f32)),
+            scale:if display.dpi==0 {1.0} else {display.dpi as f32/96.0},
+        })
+    }).collect();
+    // 保存的位置哪块屏都不在时按 `areas.first()` 兜底，主屏要排在前面。
+    areas.sort_by_key(|(primary,_)|!*primary);
+    areas.into_iter().map(|(_,area)|area).collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -153,5 +166,15 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(),bytes);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// 真机的每块屏工作区：主屏要排在最前，底边要让开 dde-dock。
+    #[test]
+    #[ignore = "需要 X 服务器，单独运行看真实工作区"]
+    fn reports_the_live_work_areas(){
+        let areas=work_areas();
+        for area in &areas{println!("work={:?} scale={}",area.rect,area.scale);}
+        assert!(!areas.is_empty(),"至少要有一块屏");
+        assert!(areas.iter().all(|area|area.rect.is_positive()&&area.scale>0.0));
     }
 }

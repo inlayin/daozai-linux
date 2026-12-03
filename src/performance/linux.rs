@@ -35,6 +35,11 @@ pub(super) struct Sampler {
     processes: Option<(Instant, HashMap<i32, (u64, u64)>)>,
     /// 上一次的整机功耗读数（RAPL 能量计数，微焦）。
     energy: Option<(Instant, u64)>,
+    /// 显卡探测结果。`gpu_ready` 为 true 时 `gpu` 才是最终结论（可能为空）。
+    gpu: Option<Gpu>,
+    gpu_ready: bool,
+    /// 上一次的 RC6 驻留时间（毫秒）与时刻。
+    rc6: Option<(Instant, u64)>,
     volumes: Option<(Instant, Vec<Volume>)>,
     page_size: Option<u64>,
 }
@@ -65,6 +70,8 @@ impl Sampler {
         }
         self.net_reading(now, &mut r);
         self.disk_reading(now, &mut r);
+        // 三联环与常驻指标都要看显卡，所以一直采。
+        r.gpu = self.gpu_busy(now);
         if temperature {
             r.cpu_temp = cpu_temperature();
         }
@@ -134,6 +141,44 @@ impl Sampler {
         (delta < 1_000_000_000_000).then(|| (delta as f64 / 1e6 / secs) as f32).filter(|watts| *watts > 0.)
     }
 
+    /// 显卡占用率。
+    ///
+    /// 没有跨驱动统一的接口：amdgpu 直接给 `gpu_busy_percent`；i915 / xe 只暴露
+    /// 省电状态（RC6）的驻留毫秒数，用「不在 RC6 里的时间占比」反推。两者都用
+    /// 「引擎忙的时间占比」这一口径，和 Windows 的 GPU 占用率含义接近，数值不会
+    /// 完全逐点相同（轻载时 i915 可能仍处在 RC6，读数偏低）。
+    fn gpu_busy(&mut self, now: Instant) -> Option<f32> {
+        if !self.gpu_ready {
+            self.gpu_ready = true;
+            self.gpu = probe_gpu();
+        }
+        let gpu = self.gpu.as_ref()?;
+        let milliseconds = match &gpu.usage {
+            GpuUsage::Percent(path) => {
+                return read(path)?.trim().parse::<f32>().ok().map(|busy| busy.clamp(0., 100.));
+            }
+            GpuUsage::Rc6(path) => read(path)?.trim().parse::<u64>().ok()?,
+        };
+        let previous = self.rc6.replace((now, milliseconds));
+        let (at, before) = previous?;
+        let elapsed = now.duration_since(at).as_millis() as f64;
+        let idle = milliseconds.checked_sub(before)? as f64;
+        // 刚接上采样、计数器回绕、或换算出的比例明显不合理时就跳过这一轮。
+        if !(200.0..=10_000.).contains(&elapsed) || idle > elapsed * 1.5 {
+            return None;
+        }
+        Some(((1.0 - idle / elapsed) * 100.).clamp(0., 100.) as f32)
+    }
+
+    /// 显卡探测结果。第一次要扫 sysfs、可能还要调一次 lspci，所以缓存下来。
+    fn gpu(&mut self) -> Option<&Gpu> {
+        if !self.gpu_ready {
+            self.gpu_ready = true;
+            self.gpu = probe_gpu();
+        }
+        self.gpu.as_ref()
+    }
+
     /// 展开页才需要的统计：程序排行、内存构成、分区容量。
     fn read_detail(&mut self, now: Instant, r: &mut Reading) {
         let page = *self.page_size.get_or_insert_with(page_size);
@@ -179,11 +224,178 @@ impl Sampler {
             self.volumes = Some((now, volumes()));
         }
         r.volumes = self.volumes.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        // 显卡型号与显存只有展开页才看，探测结果会缓存，不会反复调 lspci。
+        if let Some(gpu) = self.gpu() {
+            r.gpu_name = gpu.name.clone();
+            r.video_memory = gpu.video_memory();
+        }
     }
 }
 
 fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+/// 显卡的一项探测结果：名字、占用率的读法、显存计数器的路径。
+struct Gpu {
+    name: String,
+    usage: GpuUsage,
+    /// 专用显存（`已用`、`总量`）的 sysfs 路径；核显没有这两个文件。
+    vram: Option<(String, String)>,
+}
+
+enum GpuUsage {
+    /// amdgpu：直接给出占用率百分比。
+    Percent(String),
+    /// i915 / xe：RC6 省电状态的驻留毫秒数，靠差分反推占用率。
+    Rc6(String),
+}
+
+impl Gpu {
+    fn video_memory(&self) -> Option<(u64, u64)> {
+        let (used, total) = self.vram.as_ref()?;
+        let used = read(used)?.trim().parse::<u64>().ok()?;
+        let total = read(total)?.trim().parse::<u64>().ok()?;
+        (total > 0).then_some((used, total))
+    }
+}
+
+/// 找一张真正能报数的显卡。虚拟输出（`vkms`、`simpledrm`）和既没有占用率、
+/// 也没有 RC6 计数的驱动直接跳过；一块都找不到就返回 None，界面上显示「—」。
+fn probe_gpu() -> Option<Gpu> {
+    let mut cards: Vec<std::path::PathBuf> = std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+            name.strip_prefix("card").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+    cards.sort();
+    for card in cards {
+        let base = card.display().to_string();
+        let Some(uevent) = read(&format!("{base}/device/uevent")) else { continue };
+        let driver = field(&uevent, "DRIVER").unwrap_or_default();
+        let usage = if let Some(path) = existing(&format!("{base}/device/gpu_busy_percent")) {
+            GpuUsage::Percent(path)
+        } else if let Some(path) = existing(&format!("{base}/power/rc6_residency_ms"))
+            .or_else(|| existing(&format!("{base}/gt/gt0/rc6_residency_ms")))
+        {
+            GpuUsage::Rc6(path)
+        } else {
+            continue;
+        };
+        let vram = Some((format!("{base}/device/mem_info_vram_used"), format!("{base}/device/mem_info_vram_total")))
+            .filter(|(used, total)| std::path::Path::new(used).exists() && std::path::Path::new(total).exists());
+        // PCI_ID 是 `厂商:设备` 的十六进制；lspci 不可用时靠它查 pci.ids。
+        let pci = field(&uevent, "PCI_ID").and_then(|id| {
+            let (vendor, device) = id.split_once(':')?;
+            Some((u16::from_str_radix(vendor, 16).ok()?, u16::from_str_radix(device, 16).ok()?))
+        });
+        let slot = field(&uevent, "PCI_SLOT_NAME");
+        let name = slot
+            .as_deref()
+            .and_then(lspci_name)
+            .or_else(|| pci.and_then(|(vendor, device)| pci_ids_name(vendor, device)))
+            .unwrap_or_else(|| driver_name(&driver).to_string());
+        return Some(Gpu { name: tidy_gpu_name(&name), usage, vram });
+    }
+    None
+}
+
+fn field(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('=').map(|value| value.trim().to_string()))
+}
+
+fn existing(path: &str) -> Option<String> {
+    std::path::Path::new(path).exists().then(|| path.to_string())
+}
+
+/// 驱动自报的名字，作为型号查不到时的兜底。
+fn driver_name(driver: &str) -> &'static str {
+    match driver {
+        "i915" | "xe" => "Intel Graphics",
+        "amdgpu" | "radeon" => "AMD Radeon",
+        "nouveau" => "NVIDIA GPU",
+        "virtio_gpu" => "Virtio GPU",
+        "vmwgfx" => "VMware SVGA",
+        _ => "Graphics",
+    }
+}
+
+/// `lspci -mm -s <槽位>` 的厂商与型号：输出里型号被引号括着，第 3、5 段就是。
+fn lspci_name(slot: &str) -> Option<String> {
+    let output = std::process::Command::new("lspci").args(["-mm", "-s", slot]).output().ok()?;
+    output.status.success().then_some(())?;
+    parse_lspci(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_lspci(text: &str) -> Option<String> {
+    let fields: Vec<&str> = text.split('"').collect();
+    let (vendor, device) = (fields.get(3)?.trim(), fields.get(5)?.trim());
+    (!vendor.is_empty() && !device.is_empty()).then(|| format!("{vendor} {device}"))
+}
+
+/// 直接查 `/usr/share/misc/pci.ids`：lspci 没装时的退路。文件 1.5 MB 左右，
+/// 只在展开页第一次采样时扫一遍。
+fn pci_ids_name(vendor: u16, device: u16) -> Option<String> {
+    let text = ["/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids"].into_iter().find_map(read)?;
+    ids_lookup(&text, vendor, device)
+}
+
+fn ids_lookup(text: &str, vendor: u16, device: u16) -> Option<String> {
+    let want_vendor = format!("{vendor:04x}");
+    let want_device = format!("{device:04x}");
+    let mut in_vendor = false;
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with('\t') {
+            // 厂商行：`8086  Intel Corporation`
+            in_vendor = line.split_once(' ').is_some_and(|(id, _)| id == want_vendor);
+            continue;
+        }
+        if !in_vendor {
+            continue;
+        }
+        // 设备行是单个制表符缩进；子系统行有两个，`split_once` 后 id 为空，不会误匹配。
+        if let Some((id, name)) = line.trim_start_matches('\t').split_once(char::is_whitespace) {
+            if id == want_device {
+                return Some(name.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 把 PCI 的全称收成界面上好看的样子：
+/// 「Intel Corporation Raptor Lake-P [Iris Xe Graphics]」→「Intel Iris Xe Graphics」。
+fn tidy_gpu_name(name: &str) -> String {
+    let plain = name.replace(" Corporation", "").replace("(R)", "").replace("(TM)", "").replace(", Inc.", "");
+    // 取最后一个方括号：AMD 的记录先写厂商别名 `[AMD/ATI]`，真正的型号在后面。
+    let core = match plain.rsplit_once('[') {
+        Some((_, inner)) => inner.split(']').next().unwrap_or(inner),
+        None => plain.as_str(),
+    };
+    // 一条 PCI 记录常把几个同芯片的型号写在一起：「Radeon RX 6600/6600 XT」。
+    let core = core.split('/').next().unwrap_or(core).trim();
+    let vendor = if plain.contains("Intel") {
+        Some("Intel")
+    } else if plain.contains("NVIDIA") {
+        Some("NVIDIA")
+    } else if plain.contains("AMD") || plain.contains("ATI") || plain.contains("Advanced Micro") {
+        Some("AMD")
+    } else {
+        None
+    };
+    match vendor {
+        // 型号里已经带了厂商名就不要重复。
+        Some(vendor) if core.to_ascii_lowercase().contains(vendor.to_ascii_lowercase().as_str()) => core.to_string(),
+        Some(vendor) => format!("{vendor} {core}"),
+        None => core.to_string(),
+    }
 }
 
 fn top_memory(biggest: &HashMap<String, u64>, name: &str) -> u64 {
@@ -319,24 +531,39 @@ fn link_speed(name: &str) -> Option<u64> {
         .and_then(|text| text.trim().parse::<u64>().ok())
         .filter(|mbps| *mbps > 0);
     wired.map(|mbps| mbps * 1_000_000).or_else(|| {
-        let output = std::process::Command::new("iw")
-            .args(["dev", name, "link"])
-            .output()
-            .ok()?;
+        let output = tool("iw", &["dev", name, "link"])?;
         output.status.success().then_some(())?;
         parse_iw_bitrate(&String::from_utf8_lossy(&output.stdout))
     })
 }
 
-/// `iw dev wlan0 link` 里的一行：`        bitrate: 433.3 MBit/s`。
-/// 部分驱动还会带 `RX:` / `TX:` 前缀，两处都认。
+/// 跑一个只在 sbin 里的系统工具。
+///
+/// 从桌面会话启动时 PATH 未必带 `/usr/sbin`（systemd 的用户服务尤其如此），
+/// 而 `iw`、`wpctl` 这类工具恰恰只装在那儿，所以按 PATH 找不到就试几个固定位置。
+fn tool(name: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut candidates = vec![name.to_string()];
+    candidates.extend(["/usr/sbin", "/sbin", "/usr/local/sbin"].map(|dir| format!("{dir}/{name}")));
+    candidates.into_iter().find_map(|program| std::process::Command::new(program).args(args).output().ok())
+}
+
+/// `iw dev wlan0 link` 里的一行：`        tx bitrate: 288.2 MBit/s`。
+/// 老驱动不带方向前缀，写成 `bitrate: 54.0 MBit/s`，两种都认，优先发送方向。
 fn parse_iw_bitrate(text: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("bitrate:")?.trim();
-        let number = rest.split_whitespace().next()?.parse::<f64>().ok().filter(|v| *v > 0.)?;
+    let mut fallback = None;
+    for line in text.lines() {
+        let Some((prefix, rest)) = line.trim().split_once("bitrate:") else { continue };
+        let Some(number) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.) else {
+            continue;
+        };
         // 单位是 Mbit/s；老驱动写的是 "54.0 MBit/s"，统一按兆比特处理。
-        Some((number * 1_000_000.) as u64)
-    })
+        let mbps = (number * 1_000_000.) as u64;
+        if prefix.trim() == "tx" {
+            return Some(mbps);
+        }
+        fallback = fallback.or(Some(mbps));
+    }
+    fallback
 }
 
 /// `/sys/block` 里列出的都是整盘，分区不在其中。
@@ -672,6 +899,13 @@ mod tests {
         // 真实 `iw dev wlan0 link` 的输出片段：速率前面可能还有 RX/TX 计数行。
         let link = "Connected to 11:22:33:44:55:66 (on wlan0)\n\tSSID: Home\n\tfreq: 5180.0\n\tsignal: -47 dBm\n\tRX: 123456 bytes\n\tTX: 234567 bytes\n\tbitrate: 433.3 MBit/s\n";
         assert_eq!(parse_iw_bitrate(link), Some(433_300_000));
+        // 主流版本带方向前缀，取发送方向的速率。
+        let current = "Connected to 74:ad:cb:a4:9e:00 (on wlp0s20f3)\n\tSSID: Home\n\tsignal: -70 dBm\n\trx bitrate: 288.2 MBit/s 80MHz HE-MCS 3\n\ttx bitrate: 144.1 MBit/s 80MHz HE-MCS 1\n";
+        assert_eq!(parse_iw_bitrate(current), Some(144_100_000));
+        // 只有接收方向时退而取它，不能当成没有速率。
+        let rx_only = "\trx bitrate: 288.2 MBit/s 80MHz\n";
+        assert_eq!(parse_iw_bitrate(rx_only), Some(288_200_000));
+        assert_eq!(parse_iw_bitrate("\ttx bitrate: 0.0 MBit/s\n"), None, "零速率按没连上处理");
     }
 
     #[test]
@@ -691,13 +925,16 @@ mod tests {
         std::thread::sleep(Duration::from_secs(1));
         let reading = sampler.read(Instant::now(), true, true);
         println!(
-            "cpu={:?} kernel={:?} cores={} mhz={:?} temp={:?} watts={:?}\nmemory={:?} free={:?} cache={:?} kernel_mem={:?}\nnet={:?} total={:?} link={:?} disk={:?} active={:?}\nvolumes={:?}\nby_cpu={:?}",
+            "cpu={:?} kernel={:?} cores={} mhz={:?} temp={:?} watts={:?}\ngpu={:?} name={:?} vram={:?}\nmemory={:?} free={:?} cache={:?} kernel_mem={:?}\nnet={:?} total={:?} link={:?} disk={:?} active={:?}\nvolumes={:?}\nby_cpu={:?}",
             reading.cpu,
             reading.cpu_kernel,
             reading.cores.len(),
             reading.cpu_mhz,
             reading.cpu_temp,
             reading.cpu_watts,
+            reading.gpu,
+            reading.gpu_name,
+            reading.video_memory,
             reading.memory,
             reading.memory_free,
             reading.memory_cache,
@@ -713,5 +950,54 @@ mod tests {
         assert!(reading.cpu.is_some() && reading.memory.is_some(), "至少要能读到处理器与内存");
         assert!(!reading.by_cpu.is_empty() && !reading.by_memory.is_empty(), "程序排行要能出来");
         assert!(reading.cores.len() > 1, "逐核占用率要能出来");
+        assert!(!reading.gpu_name.is_empty(), "显卡型号要能认出来");
+    }
+
+    #[test]
+    fn lspci_reports_vendor_and_model() {
+        let line = "00:02.0 \"VGA compatible controller\" \"Intel Corporation\" \"Raptor Lake-P [Iris Xe Graphics]\" -r04 -p00 \"Huawei Technologies Co., Ltd.\" \"Device 3e6a\"";
+        assert_eq!(parse_lspci(line).as_deref(), Some("Intel Corporation Raptor Lake-P [Iris Xe Graphics]"));
+        assert_eq!(parse_lspci(""), None);
+        // 只有槽位、没有型号（某些虚拟显卡）不能拼出半个名字。
+        assert_eq!(parse_lspci("00:02.0"), None);
+    }
+
+    #[test]
+    fn gpu_names_are_shortened_for_the_ring_label() {
+        assert_eq!(tidy_gpu_name("Intel Corporation Raptor Lake-P [Iris Xe Graphics]"), "Intel Iris Xe Graphics");
+        assert_eq!(tidy_gpu_name("Advanced Micro Devices, Inc. [AMD/ATI] Navi 23 [Radeon RX 6600/6600 XT]"), "AMD Radeon RX 6600");
+        assert_eq!(tidy_gpu_name("NVIDIA Corporation GA104 [GeForce RTX 3070]"), "NVIDIA GeForce RTX 3070");
+        // 没有方括号时原样保留；厂商名已经写在型号里就不重复加。
+        assert_eq!(tidy_gpu_name("Intel Graphics"), "Intel Graphics");
+        assert_eq!(tidy_gpu_name("AMD Radeon Graphics"), "AMD Radeon Graphics");
+    }
+
+    #[test]
+    fn pci_ids_lookup_walks_vendor_then_device() {
+        // 真实 pci.ids 的缩进：厂商顶格、设备一个制表符、子系统两个。
+        let text = "# comment\n8086  Intel Corporation\n\ta7a0  Raptor Lake-P [Iris Xe Graphics]\n\t\t1e50  Some board\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t73ff  Navi 23\n";
+        assert_eq!(ids_lookup(text, 0x8086, 0xa7a0).as_deref(), Some("Raptor Lake-P [Iris Xe Graphics]"));
+        assert_eq!(ids_lookup(text, 0x1002, 0x73ff).as_deref(), Some("Navi 23"));
+        // 设备号属于别的厂商时不能串到上一个厂商名下。
+        assert_eq!(ids_lookup(text, 0x1002, 0xa7a0), None);
+        assert_eq!(ids_lookup(text, 0x1234, 0x5678), None);
+    }
+
+    #[test]
+    fn uevent_fields_are_read_by_exact_key() {
+        let text = "DRIVER=i915\nPCI_CLASS=30000\nPCI_ID=8086:A7A0\nPCI_SLOT_NAME=0000:00:02.0\n";
+        assert_eq!(field(text, "DRIVER").as_deref(), Some("i915"));
+        assert_eq!(field(text, "PCI_ID").as_deref(), Some("8086:A7A0"));
+        assert_eq!(field(text, "PCI_SLOT_NAME").as_deref(), Some("0000:00:02.0"));
+        assert_eq!(field(text, "PCI"), None, "不能把 PCI_ID 当成 PCI");
+        assert_eq!(field(text, "MODALIAS"), None);
+    }
+
+    #[test]
+    fn driver_fallback_names_cover_the_common_stacks() {
+        assert_eq!(driver_name("i915"), "Intel Graphics");
+        assert_eq!(driver_name("amdgpu"), "AMD Radeon");
+        assert_eq!(driver_name("nouveau"), "NVIDIA GPU");
+        assert_eq!(driver_name("something-new"), "Graphics");
     }
 }

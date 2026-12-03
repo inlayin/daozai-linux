@@ -95,7 +95,6 @@ struct Shell {
     /// 全屏窗口盖住本屏时隐藏岛体。Windows 由系统线程推送，Linux 自己按节拍查。
     hidden: bool,
     /// 毛玻璃皮肤的背景亮度采样（仅毛玻璃皮肤运行）。
-    #[cfg(windows)]
     backdrop: Option<daozai::backdrop::Sampler>,
     #[cfg(windows)]
     native: Option<daozai::native::Window>,
@@ -480,7 +479,7 @@ impl Shell {
             #[cfg(windows)] opening_messenger:None,
             #[cfg(windows)] tray_opening:None,
             hidden:false,
-            #[cfg(windows)] backdrop:None,
+            backdrop:None,
             #[cfg(windows)]
             native,
             #[cfg(all(windows, feature = "sdk-material"))]
@@ -636,10 +635,12 @@ impl Shell {
         });
         #[cfg(not(windows))]
         let screen=None;
-        #[cfg(windows)]
-        let (backdrop,glass_blur)=(self.backdrop.as_ref().and_then(|b|b.color()),self.native.as_ref().is_some_and(|w|w.blur_active()));
-        #[cfg(not(windows))]
-        let (backdrop,glass_blur)=(None,false);
+        // Linux 没有系统级模糊（Deepin 的合成器不提供按窗口的区域模糊），
+        // 只借用采样到的背景明暗，`glass_blur` 恒为 false。
+        let (backdrop,glass_blur)=(self.backdrop.as_ref().and_then(|b|b.color()),{
+            #[cfg(windows)]{self.native.as_ref().is_some_and(|w|w.blur_active())}
+            #[cfg(not(windows))]{false}
+        });
         #[cfg(windows)]
         let screen_locked=daozai::system::screen_locked();
         #[cfg(not(windows))]
@@ -974,10 +975,18 @@ impl eframe::App for Shell {
             if self.app.effective_skin().is_glass() && !self.hidden {
                 let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
                 let ppp=ctx.pixels_per_point();
-                if let Some(origin)=self.native.as_ref().and_then(|w|w.logical_origin(ppp)) {
-                    let points=self.app.backdrop_points(self.horizontal_width);
-                    sampler.set_points(points.iter().map(|&(x,y)|(((origin.x+x)*ppp).round() as i32,((origin.y+y)*ppp).round() as i32)).collect());
-                }
+                let points=self.app.backdrop_points(self.horizontal_width);
+                // 采样点是画布坐标，要换算到屏幕物理像素：Windows 的窗口原点由
+                // DWM 记着（含边框阴影偏移），Linux 直接从 X 服务器问窗口在根窗口的位置。
+                #[cfg(windows)]
+                let physical=self.native.as_ref().and_then(|w|w.logical_origin(ppp)).map(|origin|{
+                    points.iter().map(|&(x,y)|(((origin.x+x)*ppp).round() as i32,((origin.y+y)*ppp).round() as i32)).collect::<Vec<_>>()
+                });
+                #[cfg(not(windows))]
+                let physical=self.surface.as_ref().and_then(|s|s.origin()).map(|(ox,oy)|{
+                    points.iter().map(|&(x,y)|(ox+(x*ppp).round() as i32,oy+(y*ppp).round() as i32)).collect::<Vec<_>>()
+                });
+                if let Some(points)=physical{sampler.set_points(points);}
             } else {
                 self.backdrop=None;
             }

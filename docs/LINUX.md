@@ -45,7 +45,10 @@ cargo build --release --bin daozai
 | 屏幕划分 / 顶部栏避让 | RandR `GetMonitors` + EWMH strut | 输出名（`eDP-1`）作为显示器标识，参数持久化后仍能对上 |
 | 全屏时隐藏 | 扫描 `_NET_WM_STATE_FULLSCREEN` | 命中后真的 unmap 窗口，把合成层也让出来 |
 | 系统状态 HUD | wpctl / pactl、`/proc/net/route`、XKB led_mask | 音量、网络、锁定键、电源 |
+| 毛玻璃背景取样 | 根窗口 `GetImage` 逐点读 | 岛外取 7 点估计身后明暗，决定玻璃着色深浅 |
+| 设置窗口位置恢复 | 与岛体同一份 RandR + strut 数据 | 插拔屏幕、换缩放后仍贴合可用区域，主屏优先 |
 | 性能采样 | `/proc/stat`、`/proc/meminfo`、`/proc/diskstats`、hwmon、RAPL | 接口与 Windows 版同形，性能页共用一套 UI |
+| 显卡占用率 | amdgpu 读 `gpu_busy_percent`；i915 / xe 用 RC6 驻留时间反推 | 口径是「引擎忙的时间占比」，轻载时比 Windows 略低 |
 | 媒体播报 | MPRIS（D-Bus） | 歌名、歌手、进度、播放控制 |
 | 蓝牙 | BlueZ（D-Bus） | 设备、电量、连接状态 |
 | 托盘 | StatusNotifierItem（D-Bus） | 需要面板支持 SNI（deepin 自带） |
@@ -60,14 +63,18 @@ XKB 指示灯的实际位序是 **bit0=CapsLock、bit1=NumLock、bit2=ScrollLock
 
 ## 已知缺口
 
-- **显卡占用率**：i915 不暴露占用率接口，正路是遍历各客户端 `fdinfo` 的
-  `drm-engine-*` 时间；本机读不到这些行，也没有 amdgpu/nvidia 可验证，所以没写。
-- **无线链路速率**：优先读 `iw dev <if> link` 的当前速率；机器上没装 `iw` 时该项显示「—」。
+- **显卡占用率的精度**：i915 / xe 不暴露引擎忙时间，只能拿 RC6 省电驻留时间反推
+  （`1 − ΔRC6/Δ时间`），轻载时读数会偏低；amdgpu 有 `gpu_busy_percent`，是真正的
+  占用率。NVIDIA 私有驱动需要 `nvidia-smi`，本机没有硬件可验，暂未实现。
+- **显卡显存与温度**：核显没有专用显存，`mem_info_vram_*` 也只有 amdgpu 才有；
+  i915 的 GEM 用量在 debugfs 里、普通用户读不到，所以「专用显存」「共享显存」
+  这两行在 Intel 核显上显示「—」。显卡温度同理（核显没有独立传感器）。
 - **微信 / QQ / 飞书 / 钉钉通知**：这几个客户端的通知读取依赖 Windows 的无障碍接口，
   Linux 上需要各自适配，暂未实现。
 - **输入法切换提示**：fcitx5 的中英文切换不走 XKB group，需要单独的 D-Bus 接口。
 - **Wayland**：当前只编了 X11 后端。Wayland 会话下没有 SHAPE 的对应能力，需要改用
-  `wl_surface` 的 input region，并换一套全局指针方案。
+  `wl_surface` 的 input region，并换一套全局指针方案。此时点击穿透与背景取样都会
+  失效（窗口退回「整块矩形吃点击」），岛体本身仍能显示和操作。
 
 ## 排错
 
