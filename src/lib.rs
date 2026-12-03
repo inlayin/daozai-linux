@@ -46,6 +46,8 @@ pub mod glass;
 pub mod skin_paint;
 pub mod icons;
 pub mod input;
+#[cfg(not(windows))]
+pub mod input_linux;
 pub mod lyrics;
 #[cfg(feature="sdk-js")]
 mod lyrics_style;

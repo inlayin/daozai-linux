@@ -96,6 +96,9 @@ struct Shell {
     hidden: bool,
     /// 毛玻璃皮肤的背景亮度采样（仅毛玻璃皮肤运行）。
     backdrop: Option<daozai::backdrop::Sampler>,
+    /// 输入法提示的采样节拍。Windows 由系统线程随快照推送，Linux 自己按节拍查 fcitx5。
+    #[cfg(not(windows))]
+    input_at: PollClock,
     #[cfg(windows)]
     native: Option<daozai::native::Window>,
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -467,6 +470,8 @@ impl Shell {
             above_at: PollClock::default(),
             #[cfg(not(windows))]
             screen_at: PollClock::default(),
+            #[cfg(not(windows))]
+            input_at: PollClock::default(),
             #[cfg(not(windows))]
             hidden_applied: false,
             #[cfg(windows)] system_rx,
@@ -944,6 +949,46 @@ impl eframe::App for Shell {
                 }
             }
         }
+        // 输入法：Windows 由系统线程随快照推过来，Linux 自己问 fcitx5。
+        // 切换是即时动作，5 秒的采样节拍太慢，单独用 500ms。
+        #[cfg(not(windows))]
+        {
+            if self.input_at.ready(Duration::from_millis(500)) {
+                self.input_at = PollClock::now();
+                let next = daozai::input::State::read();
+                // Linux 没有「用户按了切换键」的旁证，状态变了就是用户切的。
+                if let Some(label) = self.input_state.observe(next, true) {
+                    if self.app.settings.system_hud {
+                        self.app.alert("键盘输入语言", label, 5, false);
+                    }
+                }
+            }
+        }
+        // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
+        // 采样点是画布坐标，要换算到屏幕物理像素：Windows 的窗口原点由 DWM 记着
+        // （含边框阴影偏移），Linux 直接从 X 服务器问窗口在根窗口的位置。
+        if self.app.effective_skin().is_glass() && !self.hidden {
+            let sampler = self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
+            let ppp = ctx.pixels_per_point();
+            let width = {
+                #[cfg(windows)] { self.horizontal_width }
+                #[cfg(not(windows))] { app::WIN_W }
+            };
+            let points = self.app.backdrop_points(width);
+            #[cfg(windows)]
+            let physical = self.native.as_ref().and_then(|w| w.logical_origin(ppp)).map(|origin| {
+                points.iter().map(|&(x, y)| (((origin.x + x) * ppp).round() as i32, ((origin.y + y) * ppp).round() as i32)).collect::<Vec<_>>()
+            });
+            #[cfg(not(windows))]
+            let physical = self.surface.as_ref().and_then(|s| s.origin()).map(|(ox, oy)| {
+                points.iter().map(|&(x, y)| (ox + (x * ppp).round() as i32, oy + (y * ppp).round() as i32)).collect::<Vec<_>>()
+            });
+            if let Some(points) = physical {
+                sampler.set_points(points);
+            }
+        } else {
+            self.backdrop = None;
+        }
         mark!("定位");
         #[cfg(windows)]
         {
@@ -971,25 +1016,6 @@ impl eframe::App for Shell {
                 self.fullscreen=observation.fullscreen;
             }
             self.hidden=!self.app.dragging_position() && daozai::display_layout::hide_for_fullscreen(self.app.settings.hide_fullscreen,self.fullscreen,daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id).map(|d|d.bounds));
-            // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
-            if self.app.effective_skin().is_glass() && !self.hidden {
-                let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
-                let ppp=ctx.pixels_per_point();
-                let points=self.app.backdrop_points(self.horizontal_width);
-                // 采样点是画布坐标，要换算到屏幕物理像素：Windows 的窗口原点由
-                // DWM 记着（含边框阴影偏移），Linux 直接从 X 服务器问窗口在根窗口的位置。
-                #[cfg(windows)]
-                let physical=self.native.as_ref().and_then(|w|w.logical_origin(ppp)).map(|origin|{
-                    points.iter().map(|&(x,y)|(((origin.x+x)*ppp).round() as i32,((origin.y+y)*ppp).round() as i32)).collect::<Vec<_>>()
-                });
-                #[cfg(not(windows))]
-                let physical=self.surface.as_ref().and_then(|s|s.origin()).map(|(ox,oy)|{
-                    points.iter().map(|&(x,y)|(ox+(x*ppp).round() as i32,oy+(y*ppp).round() as i32)).collect::<Vec<_>>()
-                });
-                if let Some(points)=physical{sampler.set_points(points);}
-            } else {
-                self.backdrop=None;
-            }
             mark!("系统状态与取样");
             let previous_pending=self.app.pending_messengers.clone();
             for event in self.messengers.poll_taskbar(ctx,&self.app.settings){match event{

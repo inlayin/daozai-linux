@@ -98,7 +98,12 @@ impl State {
         Some(Self{context:(foreground.0 as usize,focus.0 as usize),layout,profile,native})
     }}
     #[cfg(not(windows))]
-    pub fn read()->Option<Self>{None}
+    pub fn read()->Option<Self>{
+        // fcitx5 给出「输入法标识 + 是否激活」，编码成 Windows 那套语言编号，
+        // 提示文案与判重逻辑两边共用。
+        let(layout,active)=crate::input_linux::read()?;
+        Some(Self{layout,native:Some(active),..Default::default()})
+    }
 }
 #[cfg(windows)]
 fn active_profile(layout:usize)->Option<(u128,u128)>{
@@ -379,5 +384,21 @@ mod tests {
             if let Some(state)=State::read(){println!("layout={:016X} profile={:?} native={:?} read={:?}",state.layout,state.profile.map(|(a,b)|format!("{a:032X}:{b:032X}")),state.native,start.elapsed());}
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
+    }
+
+    /// Linux 侧的输入法状态用的是 Windows 那套语言编号，提示流程要能直接跑通。
+    #[cfg(not(windows))]
+    #[test]
+    fn chinese_and_english_switching_produces_a_label() {
+        use crate::input_linux::{EN, ZH};
+        let mut monitor = Monitor::new(None);
+        let chinese = State { layout: ZH, native: Some(true), ..Default::default() };
+        let english = State { layout: EN, native: Some(false), ..Default::default() };
+        // 第一次只是记下当前状态，启动时不弹提示。
+        assert_eq!(monitor.observe(Some(chinese), true), None);
+        // 关掉输入法（fcitx5 会切到 keyboard-cn）。
+        assert_eq!(monitor.observe(Some(english), true), Some("英语"));
+        assert_eq!(monitor.observe(Some(english), true), None, "状态没变不重复提示");
+        assert_eq!(monitor.observe(Some(chinese), true), Some("中文"));
     }
 }

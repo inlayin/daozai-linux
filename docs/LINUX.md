@@ -45,6 +45,7 @@ cargo build --release --bin daozai
 | 屏幕划分 / 顶部栏避让 | RandR `GetMonitors` + EWMH strut | 输出名（`eDP-1`）作为显示器标识，参数持久化后仍能对上 |
 | 全屏时隐藏 | 扫描 `_NET_WM_STATE_FULLSCREEN` | 命中后真的 unmap 窗口，把合成层也让出来 |
 | 系统状态 HUD | wpctl / pactl、`/proc/net/route`、XKB led_mask | 音量、网络、锁定键、电源 |
+| 输入法切换提示 | fcitx5 的 D-Bus 控制器 | 中 / 英 / 日 / 韩，随切换即时提示 |
 | 毛玻璃背景取样 | 根窗口 `GetImage` 逐点读 | 岛外取 7 点估计身后明暗，决定玻璃着色深浅 |
 | 设置窗口位置恢复 | 与岛体同一份 RandR + strut 数据 | 插拔屏幕、换缩放后仍贴合可用区域，主屏优先 |
 | 性能采样 | `/proc/stat`、`/proc/meminfo`、`/proc/diskstats`、hwmon、RAPL | 接口与 Windows 版同形，性能页共用一套 UI |
@@ -71,7 +72,8 @@ XKB 指示灯的实际位序是 **bit0=CapsLock、bit1=NumLock、bit2=ScrollLock
   这两行在 Intel 核显上显示「—」。显卡温度同理（核显没有独立传感器）。
 - **微信 / QQ / 飞书 / 钉钉通知**：这几个客户端的通知读取依赖 Windows 的无障碍接口，
   Linux 上需要各自适配，暂未实现。
-- **输入法切换提示**：fcitx5 的中英文切换不走 XKB group，需要单独的 D-Bus 接口。
+- **输入法**：只接了 fcitx5。用 ibus 或纯 XKB 布局切换的桌面不会提示——XKB 的 group
+  切换是键盘布局，和中文输入法的「中/英」不是一回事，混在一起会误报。
 - **Wayland**：当前只编了 X11 后端。Wayland 会话下没有 SHAPE 的对应能力，需要改用
   `wl_surface` 的 input region，并换一套全局指针方案。此时点击穿透与背景取样都会
   失效（窗口退回「整块矩形吃点击」），岛体本身仍能显示和操作。
