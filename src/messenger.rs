@@ -13,6 +13,10 @@ pub(crate) mod desktop;
 pub(crate) mod trust;
 #[cfg(windows)]
 pub use windows::{Runtime,ToastAccounts,TaskbarEvent};
+#[cfg(not(windows))]
+pub mod linux;
+#[cfg(not(windows))]
+pub use linux::{Runtime,TaskbarEvent};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum Messenger {Wechat,Qq,WeCom,Feishu,DingTalk}

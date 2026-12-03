@@ -3,7 +3,8 @@
 岛仔原本是 Windows 桌面程序，Linux 版从同一份代码编译而来：界面、页面、插件、待办、
 天气、蓝牙、媒体播报都是同一套实现，平台差异集中在几个 `src/*_linux.rs` 里。
 
-目前在 **deepin 25（X11 会话，双屏 1920×1200 + 1920×1080）** 上实测通过。
+目前在 **deepin 25（X11 会话，双屏 1920×1200 + 1920×1080）** 上实测通过；
+Wayland 会话下优先走 XWayland，原生 Wayland 的边界见「已知缺口」。
 
 ## 安装
 
@@ -46,6 +47,8 @@ cargo build --release --bin daozai
 | 全屏时隐藏 | 扫描 `_NET_WM_STATE_FULLSCREEN` | 命中后真的 unmap 窗口，把合成层也让出来 |
 | 系统状态 HUD | wpctl / pactl、`/proc/net/route`、XKB led_mask | 音量、网络、锁定键、电源 |
 | 输入法切换提示 | fcitx5 的 D-Bus 控制器 | 中 / 英 / 日 / 韩，随切换即时提示 |
+| 消息提醒 | EWMH 的 `_NET_WM_STATE_DEMANDS_ATTENTION` | 任务栏闪烁在 X11 里的等价物；点图标发 `_NET_ACTIVE_WINDOW` 把窗口提到前台 |
+| Wayland 会话 | 同时编入 x11 与 wayland 后端，会话里优先走 XWayland | 见下方缺口，原生 Wayland 的能力边界写在那里 |
 | 毛玻璃背景取样 | 根窗口 `GetImage` 逐点读 | 岛外取 7 点估计身后明暗，决定玻璃着色深浅 |
 | 设置窗口位置恢复 | 与岛体同一份 RandR + strut 数据 | 插拔屏幕、换缩放后仍贴合可用区域，主屏优先 |
 | 性能采样 | `/proc/stat`、`/proc/meminfo`、`/proc/diskstats`、hwmon、RAPL | 接口与 Windows 版同形，性能页共用一套 UI |
@@ -70,13 +73,22 @@ XKB 指示灯的实际位序是 **bit0=CapsLock、bit1=NumLock、bit2=ScrollLock
 - **显卡显存与温度**：核显没有专用显存，`mem_info_vram_*` 也只有 amdgpu 才有；
   i915 的 GEM 用量在 debugfs 里、普通用户读不到，所以「专用显存」「共享显存」
   这两行在 Intel 核显上显示「—」。显卡温度同理（核显没有独立传感器）。
-- **微信 / QQ / 飞书 / 钉钉通知**：这几个客户端的通知读取依赖 Windows 的无障碍接口，
-  Linux 上需要各自适配，暂未实现。
+- **消息提醒只覆盖 X11 / XWayland 上的客户端**：`_NET_WM_STATE_DEMANDS_ATTENTION` 是
+  X11 的窗口属性，Wayland 原生窗口没有 X 窗口号，读不到。另外它只在客户端主动「请求
+  注意」时出现——把微信设成静默通知、或者客户端自己关掉了任务栏闪烁，就不会提醒。
+  从协议上说这是同一条信号，不是没接。
 - **输入法**：只接了 fcitx5。用 ibus 或纯 XKB 布局切换的桌面不会提示——XKB 的 group
   切换是键盘布局，和中文输入法的「中/英」不是一回事，混在一起会误报。
-- **Wayland**：当前只编了 X11 后端。Wayland 会话下没有 SHAPE 的对应能力，需要改用
-  `wl_surface` 的 input region，并换一套全局指针方案。此时点击穿透与背景取样都会
-  失效（窗口退回「整块矩形吃点击」），岛体本身仍能显示和操作。
+- **Wayland 原生后端**：两个后端都编进去了，会话里优先走 XWayland（探测到它连得上
+  就摘掉 `WAYLAND_DISPLAY`）。XWayland 可用时全部能力都在，因为点击穿透、岛体定位、
+  背景取样本来就是 X11 语义。
+  只有 XWayland 不可用、退回原生 Wayland 时有这几处降级，原因是 winit 不把
+  `wl_surface` 暴露给应用：拿不到它就没法设 input region，也没有 layer-shell 可以贴顶。
+  - 岛体位置由合成器决定（居中），不能贴屏幕顶部；
+  - 透明区域会吃掉点击，点击穿透失效；
+  - 玻璃皮肤拿不到背景亮度，退回默认不透明度；
+  - 剪贴板历史、显示器布局同样依赖 X11，一并退化为默认行为。
+  原生 Wayland 下窗口本身能正常显示和交互，`xdg_toplevel` 与帧提交都实测过。
 
 ## 排错
 

@@ -4,7 +4,6 @@
 use eframe::egui::{self, Color32, Pos2};
 use daozai::app::{self, App, Cmd, Env, Options};
 use daozai::smtc;
-#[cfg(windows)]
 use daozai::messenger::{self,OpenError,TaskbarEvent};
 use daozai::poll_clock::PollClock;
 use std::time::{Duration, Instant};
@@ -83,9 +82,10 @@ struct Shell {
     input_keys:Option<daozai::input::Shortcuts>,
     #[cfg(windows)]
     incoming: Option<daozai::system::Notifications>,
-    #[cfg(windows)]
+    /// 消息提醒的运行时。Windows 走任务栏闪烁 + 系统 toast，Linux 走 EWMH 的
+    /// 「请求注意」状态，两者对外暴露同一种事件。
     messengers:messenger::Runtime,
-    #[cfg(windows)]
+    /// 未读账号的存活巡检节拍。Linux 上窗口销毁不会撤属性，只能自己查进程。
     unread_at:PollClock,
     #[cfg(windows)]
     opening_messenger:Option<(app::Unread,Instant)>,
@@ -479,8 +479,8 @@ impl Shell {
             input_state:daozai::input::Monitor::new(initial_input),
             #[cfg(windows)] input_keys:daozai::input::Shortcuts::start(),
             #[cfg(windows)] incoming,
-            #[cfg(windows)] messengers:Default::default(),
-            #[cfg(windows)] unread_at:PollClock::default(),
+            messengers:Default::default(),
+            unread_at:PollClock::default(),
             #[cfg(windows)] opening_messenger:None,
             #[cfg(windows)] tray_opening:None,
             hidden:false,
@@ -1098,6 +1098,41 @@ impl eframe::App for Shell {
                 }
             }
         }
+        // 消息提醒（Linux）：未读来自 EWMH 的「请求注意」属性，由后台线程监听 X
+        // 属性变化后推过来。装配顺序与 Windows 分支对齐——收提醒、前台切过去算已读、
+        // 客户端自己撤掉属性算已读、进程没了就丢掉。
+        #[cfg(not(windows))]
+        {
+            for event in self.messengers.poll_taskbar(&self.app.settings){match event{
+                TaskbarEvent::Status(client,status)=>self.app.set_messenger_status(client,status),
+                TaskbarEvent::Message(unread,target)=>{
+                    if let Some(unread)=self.messengers.register_taskbar(unread,target){self.app.receive_messenger_reminder(unread);}
+                }
+                // 归 toast 通道的客户端（QQ）在 Linux 上没有系统通知源，改用「请求注意」
+                // 的时机投递一条，走的是和 Windows 完全一样的通知入口。
+                TaskbarEvent::Toast(unread)=>{
+                    if self.messengers.register_taskbar(unread,None).is_some(){
+                        let source=unread.source;
+                        let body=daozai::tr!("有新消息 · 请到{}查看", "New message · Open {} to read";source.name());
+                        self.app.receive_notification_from(source.name().into(),source.adapter().notification_id.into(),body,Some(unread));
+                    }
+                }
+            }}
+            for unread in self.messengers.take_cleared(){self.app.discard_unread(unread);}
+            let mut sources:Vec<messenger::Messenger>=Vec::new();
+            for unread in &self.app.pending_messengers{if !sources.contains(&unread.source){sources.push(unread.source);}}
+            if let Some((source,pid))=self.messengers.foreground(&sources){
+                if self.app.pending_messengers.iter().any(|unread|unread.viewed_by(source,pid)){
+                    self.messengers.viewed_client(source,pid);
+                    self.app.viewed_client(source,pid);
+                }
+            }
+            if self.unread_at.ready(Duration::from_secs(1)){
+                self.unread_at=PollClock::now();
+                for unread in self.messengers.exited(&self.app.pending_messengers){self.app.discard_unread(unread);}
+            }
+            if !self.app.pending_messengers.is_empty(){ctx.request_repaint_after(Duration::from_secs(1));}
+        }
         if let Some((message,rx))=&self.seek_rx {
             if let Some(success)=match rx.try_recv(){Ok(success)=>Some(success),Err(std::sync::mpsc::TryRecvError::Disconnected)=>Some(false),Err(_)=>None}{
                 let message=*message;
@@ -1444,6 +1479,19 @@ impl eframe::App for Shell {
                                 if error==OpenError::Unidentified{self.app.reveal_messenger_notice(unread);}
                                 self.app.messenger_unavailable(error.message(unread.source));ctx.request_repaint();
                             }
+                        }
+                    }
+                    // Linux 上「打开」就是给窗口发 `_NET_ACTIVE_WINDOW`，本地请求，毫秒级，
+                    // 不走后台线程。是否算已读交给上面的事件块：客户端撤掉「请求注意」
+                    // 或者前台真的切过去，任一发生都会把这条摘掉。
+                    #[cfg(not(windows))]
+                    {
+                        if !self.app.pending_messengers.contains(&unread){continue;}
+                        if let Err(error)=self.messengers.activate(unread){
+                            if error==OpenError::Exited{self.app.discard_unread(unread);}
+                            else if unread.source.adapter().dismiss_unread{self.app.reveal_messenger_notice(unread);}
+                            self.app.messenger_unavailable(error.message(unread.source));
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -2226,7 +2274,35 @@ fn disable_material(app: &mut App, ctx: &egui::Context, error: String, _installe
     }
 }
 
+/// Wayland 会话下优先走 XWayland 的 X11 后端。
+///
+/// 原生 Wayland 只给一个由合成器摆位的普通窗口：winit/eframe 不暴露 `wl_surface`，
+/// 拿不到它就没法设 input region（点击穿透），也不能用 layer-shell 贴顶，
+/// 背景取样更没有 `GetImage` 的对应物。XWayland 把这三件事都还原成 X11 语义，
+/// 所以只要它连得上，体验完整度远高于原生 Wayland。
+///
+/// 探测失败就保持原样：winit 会退回原生 Wayland，能显示、能交互，但岛体由合成器
+/// 居中、透明区域会吃掉点击、玻璃皮肤拿不到背景亮度（见 docs/LINUX.md）。
+#[cfg(not(windows))]
+fn prefer_x11_backend() {
+    let has = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if !has("WAYLAND_DISPLAY") || !has("DISPLAY") {
+        return;
+    }
+    // 先确认 XWayland 真的连得上，再摘掉 Wayland 选项：它半死不活时强制 X11
+    // 会把窗口彻底搞没，还不如退回原生 Wayland。
+    if x11rb::connect(None).is_err() {
+        return;
+    }
+    // winit 0.30 没有 WINIT_UNIX_BACKEND 了，按这两个变量挑后端：看不到
+    // WAYLAND_DISPLAY 就只会走 X11。
+    std::env::remove_var("WAYLAND_DISPLAY");
+    diagnostics::startup("Wayland 会话：改用 XWayland 的 X11 后端");
+}
+
 fn run() -> eframe::Result<()> {
+    #[cfg(not(windows))]
+    prefer_x11_backend();
     // 自动重启或「立即重启」拉起的新进程：先等旧进程退出，再做单实例检查。
     diagnostics::wait_for_previous_instance();
     // 单实例：Windows 抢互斥体，Linux 抢会话总线上的 org.daozai.Island。
