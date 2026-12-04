@@ -32,7 +32,10 @@ fn open_browser(url:&str)->Result<(),String>{
     Ok(())
 }
 #[cfg(not(windows))]
-fn open_browser(_url:&str)->Result<(),String>{Err("WorkBuddy 登录暂仅支持 Windows".into())}
+fn open_browser(url:&str)->Result<(),String>{
+    let opener=if cfg!(target_os="macos"){"open"}else{"xdg-open"};
+    std::process::Command::new(opener).arg(url).spawn().map(|_|()).map_err(|_|"无法打开默认浏览器，请检查系统设置".into())
+}
 
 pub(super) fn connect(expected:Option<&str>,cancel:Arc<AtomicBool>)->Result<(String,Snapshot),String>{
     let agent=super::super::http_agent();

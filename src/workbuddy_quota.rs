@@ -1,7 +1,7 @@
 //! WorkBuddy 官方客户端积分汇总，浏览器授权连接。
 use super::{Account,Snapshot};
 use serde_json::Value;
-use std::{io::Read,sync::mpsc,time::Duration};
+use std::{io::Read,path::PathBuf,sync::mpsc,time::Duration};
 #[derive(Clone,Debug)]
 #[derive(serde::Serialize,serde::Deserialize)]
 pub struct Credits {pub remaining:f64,pub packages:Vec<(String,f64)>}
@@ -43,11 +43,28 @@ fn session_path(id:&str)->Result<std::path::PathBuf,String>{
     if id.len()!=64 || !id.bytes().all(|c|c.is_ascii_hexdigit()){return Err("WorkBuddy 账号标识无效".into());}
     Ok(crate::model::config_dir().join("credentials").join(format!("workbuddy-{id}.bin")))
 }
+// Windows 用 DPAPI；其他系统与 Linux 凭据存储同一保护级别，靠 0600 文件权限。
+#[cfg(windows)]
+fn seal_session(bytes:&[u8])->Result<Vec<u8>,String>{super::gemini::protect(bytes,true)}
+#[cfg(not(windows))]
+fn seal_session(bytes:&[u8])->Result<Vec<u8>,String>{Ok(bytes.to_vec())}
+#[cfg(windows)]
+fn open_session(bytes:&[u8])->Result<Vec<u8>,String>{super::gemini::protect(bytes,false)}
+#[cfg(not(windows))]
+fn open_session(bytes:&[u8])->Result<Vec<u8>,String>{Ok(bytes.to_vec())}
 fn save_session(id:&str,session:&Session)->Result<(),String>{
     let path=session_path(id)?;
     let bytes=serde_json::to_vec(session).map_err(|_|"登录会话无效")?;
-    let encrypted=super::gemini::protect(&bytes,true)?;
-    std::fs::create_dir_all(path.parent().unwrap()).and_then(|_|crate::model::atomic_write(&path,&encrypted)).map_err(|_|"无法保存 WorkBuddy 登录会话".into())
+    let sealed=seal_session(&bytes)?;
+    let dir=path.parent().unwrap();
+    std::fs::create_dir_all(dir).and_then(|_|crate::model::atomic_write(&path,&sealed)).map_err(|_|"无法保存 WorkBuddy 登录会话".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir,std::fs::Permissions::from_mode(0o700)).map_err(|_|"无法设置 WorkBuddy 会话目录权限".to_string())?;
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).map_err(|_|"无法设置 WorkBuddy 会话权限".to_string())?;
+    }
+    Ok(())
 }
 pub fn forget(account:&Account){
     if let Some(path)=account.slot.as_deref().and_then(|id|session_path(id).ok()){let _=std::fs::remove_file(path);}
@@ -105,18 +122,65 @@ fn with_transport_retry<T>(agent:&ureq::Agent,origin:&str,request:impl Fn(&ureq:
         .resolver(move |name:&str|if name==endpoint{Ok(ips.clone())}else{Err(std::io::Error::other("官网地址不匹配"))}).build();
     request(&direct)
 }
+// 本机客户端登录文件按平台放在不同数据目录，文件名也随客户端版本变化。
+#[cfg(windows)]
+fn client_auth_dirs()->Vec<PathBuf>{
+    std::env::var_os("LOCALAPPDATA").map(|base|vec![PathBuf::from(base).join("CodeBuddyExtension/Data/Public/auth")]).unwrap_or_default()
+}
+#[cfg(not(windows))]
+fn client_auth_dirs()->Vec<PathBuf>{
+    linux_auth_dirs(std::env::var_os("XDG_DATA_HOME"),std::env::var_os("HOME"))
+}
+// Linux 客户端把登录放在 XDG 数据目录；部分旧版本仍写 ~/.config。
+#[cfg(not(windows))]
+fn linux_auth_dirs(xdg:Option<std::ffi::OsString>,home:Option<std::ffi::OsString>)->Vec<PathBuf>{
+    let mut bases=Vec::new();
+    if let Some(xdg)=xdg.map(PathBuf::from).filter(|p|p.is_absolute()){bases.push(xdg);}
+    if let Some(home)=home.map(PathBuf::from){bases.push(home.join(".local/share"));bases.push(home.join(".config"));}
+    let mut dirs:Vec<PathBuf>=Vec::new();
+    for base in bases{
+        let dir=base.join("CodeBuddyExtension/Data/Public/auth");
+        if !dirs.contains(&dir){dirs.push(dir);}
+    }
+    dirs
+}
+fn local_auth_file()->Option<PathBuf>{
+    #[cfg(windows)]
+    const NAMES:[&str;2]=["workbuddy-desktop-ai.info","workbuddy-desktop.info"];
+    #[cfg(not(windows))]
+    const NAMES:[&str;2]=["workbuddy-desktop.info","workbuddy-desktop-ai.info"];
+    let paths:Vec<PathBuf>=client_auth_dirs().into_iter().flat_map(|dir|NAMES.map(|name|dir.join(name))).collect();
+    paths.iter().find(|path|path.is_file()&&!logged_out(path)).cloned()
+        .or_else(||paths.into_iter().find(|path|path.is_file()))
+}
+fn logged_out(path:&std::path::Path)->bool{
+    let mut name=path.file_name().map(|name|name.to_os_string()).unwrap_or_default();
+    name.push(".logged-out");
+    path.with_file_name(name).exists()
+}
 // 只读取客户端当前会话；未知加密格式交给独立官网登录，不改写客户端文件。
-fn local_snapshot(agent:&ureq::Agent,expected:Option<&str>)->Result<(String,Snapshot),String>{
-    let base=std::env::var_os("LOCALAPPDATA").ok_or("未找到本机用户目录")?;
-    let path=std::path::PathBuf::from(base).join("CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info");
-    if path.with_extension("info.logged-out").exists(){return Err("WorkBuddy 客户端已退出登录".into());}
+fn local_auth(expected:Option<&str>)->Result<(String,Value),String>{
+    let path=local_auth_file().ok_or("未找到 WorkBuddy 客户端登录")?;
+    if logged_out(&path){return Err("WorkBuddy 客户端已退出登录".into());}
     let raw=std::fs::read(&path).map_err(|_|"未找到 WorkBuddy 客户端登录")?;
     let root:Value=serde_json::from_slice(&raw).map_err(|_|"无法读取 WorkBuddy 客户端登录")?;
-    let uid=root.pointer("/account/uid").and_then(Value::as_str).ok_or("客户端尚未登录")?;
+    let uid=root.pointer("/account/uid").and_then(Value::as_str).filter(|uid|!uid.is_empty()).ok_or("客户端尚未登录")?;
     let id=slot(uid);
     if expected.is_some_and(|s|s!=id){return Err("客户端当前账号与已绑定账号不同".into());}
     if root.pointer("/account/isCurrentOneIdEnterprise")==Some(&Value::Bool(true)){return Err("请使用 WorkBuddy 个人账号".into());}
-    let token=root.pointer("/auth/accessToken").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or("客户端登录已加密，请通过官网连接")?;
+    Ok((id,root))
+}
+fn local_identity(expected:Option<&str>)->Result<String,String>{
+    local_auth(expected).map(|(id,_)|id)
+}
+fn local_snapshot(agent:&ureq::Agent,expected:Option<&str>)->Result<(String,Snapshot),String>{
+    let (id,root)=local_auth(expected)?;
+    let uid=root.pointer("/account/uid").and_then(Value::as_str).unwrap();
+    let token=match root.pointer("/auth/accessToken"){
+        Some(Value::String(token)) if !token.is_empty()=>token,
+        Some(Value::Object(_))=>return Err("WorkBuddy 客户端登录已加密，请点击重新连接".into()),
+        _=>return Err("WorkBuddy 客户端尚未登录".into()),
+    };
     let domain=root.pointer("/auth/domain").and_then(Value::as_str).unwrap_or_default();
     let response=agent.post("https://www.codebuddy.cn/billing/meter/get-user-resource-summary")
         .set("Authorization",&format!("Bearer {token}")).set("X-User-Id",uid).set("X-Domain",domain)
@@ -150,7 +214,7 @@ pub fn fetch(agent:&ureq::Agent,account:&Account)->Result<Snapshot,(String,u64)>
     let path=session_path(id).map_err(|e|(e,0))?;
     match std::fs::read(&path){
         Ok(bytes)=>{
-            let raw=super::gemini::protect(&bytes,false).map_err(|e|(e,30))?;
+            let raw=open_session(&bytes).map_err(|e|(e,30))?;
             let mut session:Session=serde_json::from_slice(&raw).map_err(|_|("保存的 WorkBuddy 会话无效，请重新连接".into(),0))?;
             match query(agent,&session,id){
                 Ok(snapshot)=>return Ok(snapshot),
@@ -178,7 +242,6 @@ pub fn fetch(agent:&ureq::Agent,account:&Account)->Result<Snapshot,(String,u64)>
     }
     Err(("WorkBuddy 登录已过期或尚未连接，请点击重新连接".into(),60))
 }
-#[cfg(windows)]
 #[path="workbuddy_login.rs"]
 mod login;
 
@@ -191,14 +254,16 @@ impl Connect {
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel=cancel.clone();
         std::thread::spawn(move||{let result=(||{
-            let local=local_snapshot(&super::http_agent(),expected.as_deref());
-            #[cfg(windows)]
+            let agent=super::http_agent();
+            let local=local_snapshot(&agent,expected.as_deref());
             let (slot,snapshot)=match local{
                 Ok(result)=>result,
-                Err(_)=>login::connect(expected.as_deref(),worker_cancel)?,
+                Err(_)=>{
+                    // 本机客户端登录已识别时，官网授权必须落在同一个个人账号上。
+                    let bound=local_identity(expected.as_deref()).ok();
+                    login::connect(bound.as_deref().or(expected.as_deref()),worker_cancel)?
+                },
             };
-            #[cfg(not(windows))]
-            let (slot,snapshot):(String,Snapshot)=return Err("WorkBuddy 登录暂仅支持 Windows".into());
             Ok(Connected{slot,label:if alias.trim().is_empty(){"WorkBuddy".into()}else{alias.trim().into()},snapshot})
         })();let _=tx.send(result);});Self{rx,cancel}
     }
@@ -213,6 +278,28 @@ impl Connect {
         assert_eq!(session.cookie,"session=test");
     }
     #[test]
+    #[cfg(not(windows))]
+    fn linux_auth_dirs_follow_xdg_then_home(){
+        use std::ffi::OsString;
+        let dirs=linux_auth_dirs(Some(OsString::from("/tmp/wb-xdg")),Some(OsString::from("/home/tester")));
+        assert_eq!(dirs[0],PathBuf::from("/tmp/wb-xdg/CodeBuddyExtension/Data/Public/auth"));
+        assert!(dirs.contains(&PathBuf::from("/home/tester/.local/share/CodeBuddyExtension/Data/Public/auth")));
+        assert!(dirs.contains(&PathBuf::from("/home/tester/.config/CodeBuddyExtension/Data/Public/auth")));
+        assert_eq!(linux_auth_dirs(None,Some(OsString::from("/home/tester")))[0],PathBuf::from("/home/tester/.local/share/CodeBuddyExtension/Data/Public/auth"));
+        assert!(linux_auth_dirs(Some(OsString::from("relative")),None).is_empty());
+    }
+    #[test]
+    fn logged_out_marker_matches_client_file(){
+        let dir=std::env::temp_dir().join(format!("daozai-wb-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("workbuddy-desktop.info");
+        std::fs::write(&path,b"{}").unwrap();
+        assert!(!logged_out(&path));
+        std::fs::write(dir.join("workbuddy-desktop.info.logged-out"),b"").unwrap();
+        assert!(logged_out(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     #[cfg(windows)]
     #[ignore="手动验证默认浏览器官网登录，需用户完成登录"]
     fn workbuddy_login_without_extension(){
@@ -225,7 +312,7 @@ impl Connect {
         let (id,snapshot)=result.expect("官网登录");
         assert!(snapshot.credits.is_some());
         let bytes=std::fs::read(session_path(&id).unwrap()).unwrap();
-        let session:Session=serde_json::from_slice(&super::super::gemini::protect(&bytes,false).unwrap()).unwrap();
+        let session:Session=serde_json::from_slice(&open_session(&bytes).unwrap()).unwrap();
         assert!(query(&super::super::http_agent(),&session,&id).map_err(Failure::message).unwrap().credits.is_some());
     }
     #[test]
@@ -235,7 +322,7 @@ impl Connect {
         let a=config.accounts.iter().find(|a|a.enabled&&a.provider==super::super::Provider::WorkBuddy).unwrap();
         let id=a.slot.as_deref().unwrap();
         let bytes=std::fs::read(session_path(id).unwrap()).unwrap();
-        let mut session:Session=serde_json::from_slice(&super::super::gemini::protect(&bytes,false).unwrap()).unwrap();
+        let mut session:Session=serde_json::from_slice(&open_session(&bytes).unwrap()).unwrap();
         let agent=super::super::http_agent();
         session.auth=Some(refresh_auth(&agent,&session).map_err(Failure::message).unwrap());
         save_session(id,&session).unwrap();
@@ -248,7 +335,7 @@ impl Connect {
         let a=config.accounts.iter().find(|a|a.enabled&&a.provider==super::super::Provider::WorkBuddy).unwrap();
         let id=a.slot.as_deref().unwrap();
         let bytes=std::fs::read(session_path(id).unwrap()).unwrap();
-        let s:Session=serde_json::from_slice(&super::super::gemini::protect(&bytes,false).unwrap()).unwrap();
+        let s:Session=serde_json::from_slice(&open_session(&bytes).unwrap()).unwrap();
         let snapshot=query(&super::super::http_agent(),&s,id).map_err(Failure::message).unwrap();
         assert!(snapshot.credits.is_some());
     }
