@@ -163,6 +163,7 @@ impl AuthorTools {
                     self.notice = Some(Notice::Error(message.into()));
                     return;
                 }
+                #[cfg(windows)]
                 match crate::system::pick_folder_for("选择插件模板的保存位置") {
                     Ok(Some(parent)) => match market::create_template(
                         &parent,
@@ -179,8 +180,15 @@ impl AuthorTools {
                     Ok(None) => {}
                     Err(error) => self.notice = Some(Notice::Error(error.to_string())),
                 }
+                #[cfg(not(windows))]
+                {
+                    self.notice = Some(Notice::Error(
+                        "创建插件模板需要原生文件夹选择对话框，暂仅 Windows 支持".into(),
+                    ));
+                }
             }
             Action::Validate => {
+                #[cfg(windows)]
                 match crate::system::pick_files_for("选择要校验的 plugin.json", false) {
                     Ok(files) => {
                         if let Some(path) = files.first() {
@@ -191,6 +199,12 @@ impl AuthorTools {
                         }
                     }
                     Err(error) => self.notice = Some(Notice::Error(error.to_string())),
+                }
+                #[cfg(not(windows))]
+                {
+                    self.notice = Some(Notice::Error(
+                        "校验插件目录需要原生文件选择对话框，暂仅 Windows 支持".into(),
+                    ));
                 }
             }
         }

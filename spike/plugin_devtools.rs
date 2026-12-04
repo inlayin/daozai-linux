@@ -362,7 +362,6 @@ fn script_location(stack: &str) -> Option<(u32, u32)> {
     })
 }
 
-#[cfg(windows)]
 pub(super) fn capability_report(manifest: &Value) -> String {
     let runtime = manifest["runtime"].as_str().unwrap_or("");
     let mut report = String::from("能力自检");

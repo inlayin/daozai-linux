@@ -953,6 +953,10 @@ fn temporary_sibling(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+// 把临时文件发布为目标；目标已存在时必须失败（不覆盖）。Windows 用
+// MoveFileExW 无替换标志实现，Linux/macOS 用硬链接达成同样的原子语义：
+// 同名链接天然报 AlreadyExists，成功后删掉临时路径即可。
+#[cfg(windows)]
 fn move_new(tmp: &Path, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{HRESULT, PCWSTR};
@@ -979,6 +983,27 @@ fn move_new(tmp: &Path, path: &Path) -> io::Result<()> {
             io::Error::other(error)
         }
     })
+}
+
+#[cfg(not(windows))]
+fn move_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    match std::fs::hard_link(tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(error) => {
+            // 跨文件系统时硬链接不可用（EXDEV），退回 rename + 目标检查。
+            if error.kind() == io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(18) {
+                if path.exists() {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, error));
+                }
+                std::fs::rename(tmp, path)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1181,12 +1206,15 @@ pub(in crate::sdk_spike) fn author_command(args: &[OsString]) -> Option<ExitCode
         return None;
     }
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn AttachConsole(process_id: u32) -> i32;
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        // Windows 图形程序的显式作者命令与父终端共用控制台。
+        unsafe { AttachConsole(u32::MAX) };
     }
-    // Windows 图形程序的显式作者命令与父终端共用控制台。
-    unsafe { AttachConsole(u32::MAX) };
     let result = match (operation, &args[2..]) {
         ("--plugin-test", [manifest]) => test_project(Path::new(manifest), None),
         ("--plugin-test", [manifest, flag, mock]) if flag == "--input" => {

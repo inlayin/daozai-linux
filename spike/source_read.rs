@@ -18,7 +18,6 @@ const URL_ERROR: &str = "请输入 http://127.0.0.1、http://[::1] 或 http://lo
 pub(super) enum SourceKind {
     File,
     Loopback,
-    #[cfg(windows)]
     Https,
 }
 
@@ -26,9 +25,7 @@ pub(super) enum SourceKind {
 pub(super) enum SourceGrant {
     File(PathBuf),
     Loopback(String),
-    #[cfg(windows)]
     Https { url: String },
-    #[cfg(windows)]
     HttpsSources { hosts: Vec<String>, sources: Vec<super::source_https::NetworkSource> },
 }
 
@@ -37,7 +34,6 @@ impl SourceGrant {
         match self {
             Self::File(_) => SourceKind::File,
             Self::Loopback(_) => SourceKind::Loopback,
-            #[cfg(windows)]
             Self::Https { .. } | Self::HttpsSources { .. } => SourceKind::Https,
         }
     }
@@ -47,7 +43,6 @@ impl SourceGrant {
         match self {
             Self::File(path) => read_file(path, cancelled),
             Self::Loopback(address) => read_http(address, cancelled),
-            #[cfg(windows)]
             Self::Https { .. } | Self::HttpsSources { .. } => Err(io::Error::other("HTTPS 数据源缺少网络配置")),
         }
     }

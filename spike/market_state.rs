@@ -130,6 +130,7 @@ impl LocalPlugins {
                 record.market_revoked = true;
                 self.cancel_market(&entry.id);
                 self.refresh_page_shortcuts();
+                #[cfg(windows)]
                 self.sync_wireless();
                 self.notice = format!("插件已停用，无法保存撤回状态：{error}");
             }

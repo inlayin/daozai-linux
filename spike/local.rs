@@ -30,22 +30,16 @@ pub(crate) use pinned::{PinnedDisplay, PinnedPrimary};
 pub(crate) use interactions::PinnedActionResult;
 #[path = "cover.rs"]
 mod cover;
-#[cfg(windows)]
 #[path = "market.rs"]
 pub(super) mod market;
-#[cfg(windows)]
 #[path = "market_metrics.rs"]
 mod market_metrics;
-#[cfg(windows)]
 #[path = "market_state.rs"]
 mod market_state;
-#[cfg(windows)]
 #[path = "source_https.rs"]
 mod source_https;
-#[cfg(windows)]
 #[path = "source_request.rs"]
 mod source_request;
-#[cfg(windows)]
 #[path = "source_secrets.rs"]
 mod source_secrets;
 #[path = "source_read.rs"]
@@ -92,7 +86,6 @@ const BACKDROP_PERMISSION: &str = "screen.backdrop";
 const SOURCE_PERMISSION: &str = "source.read";
 const API_VERSION: u32 = 2;
 const WIRELESS_PLUGIN_ID: &str = "daozai.wireless-receivers";
-#[cfg(windows)]
 const WIRELESS_FEEDBACK_URL: &str = "https://github.com/Renly1994/xiaotang-daozai/issues/267";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -186,10 +179,8 @@ struct Manifest {
     capabilities: Vec<String>,
     data_version: u32,
     permissions: BTreeMap<String, Value>,
-    #[cfg(windows)]
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     network: Option<source_https::Network>,
-    #[cfg(windows)]
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     attribution: Option<source_https::Attribution>,
     settings: Vec<Field>,
@@ -264,7 +255,6 @@ struct Record {
     from_market: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     official_market: bool,
-    #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     presentation: Option<market::Presentation>,
     package: Option<Package>,
@@ -275,16 +265,12 @@ struct Record {
     material_granted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_grant: Option<SourceGrant>,
-    #[cfg(windows)]
     #[serde(default, skip_serializing_if = "is_false")]
     device_use_granted: bool,
-    #[cfg(windows)]
     #[serde(default, skip_serializing_if = "is_false")]
     codex_tasks_granted: bool,
-    #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_refresh_seconds: Option<u32>,
-    #[cfg(windows)]
     #[serde(default, skip_serializing_if = "is_false")]
     market_revoked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -309,21 +295,18 @@ impl Record {
         if Some(grant.kind()) != self.source_kind() {
             return None;
         }
-        #[cfg(windows)]
         if grant.kind() == SourceKind::Https && !self.network()?.accepts(grant) {
             return None;
         }
         Some(grant)
     }
 
-    #[cfg(windows)]
     fn network(&self) -> Option<&source_https::Network> {
         self.package.as_ref()?.manifest.network.as_ref()
     }
 
     fn refresh_interval(&self) -> Duration {
         let seconds = self.package.as_ref().unwrap().manifest.refresh_seconds;
-        #[cfg(windows)]
         let seconds = self.network().map_or(seconds, |network| {
             network.refresh_seconds(seconds, self.source_refresh_seconds)
         });
@@ -374,7 +357,6 @@ impl Record {
 
     #[cfg(feature = "sdk-material")]
     fn material_package(&self) -> Option<&Package> {
-        #[cfg(windows)]
         if self.market_revoked {
             return None;
         }
@@ -417,12 +399,10 @@ struct Output {
     next_refresh_at: Option<i64>,
     #[serde(default)]
     goto: Option<String>,
-    #[cfg(windows)]
     #[serde(rename = "openCodexTask")]
     open_codex_task: Option<CodexTaskRequest>,
 }
 
-#[cfg(windows)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodexTaskRequest {
@@ -435,7 +415,6 @@ enum SourceInput {
     Unconfigured,
     Ready { text: String },
     Offline,
-    #[cfg(windows)]
     #[serde(skip)]
     Multiple(BTreeMap<String, SourceInput>),
 }
@@ -444,7 +423,6 @@ impl SourceInput {
     fn ready(&self) -> bool {
         match self {
             Self::Ready { .. } => true,
-            #[cfg(windows)]
             Self::Multiple(sources) => sources.values().any(Self::ready),
             _ => false,
         }
@@ -475,7 +453,6 @@ impl Manifest {
         if !self.settings.is_empty() {
             return true;
         }
-        #[cfg(windows)]
         if self.source_kind() == Some(SourceKind::Https)
             && self.network.as_ref().is_some_and(|network| network.min_refresh_seconds.is_some())
         {
@@ -543,7 +520,6 @@ impl Manifest {
         match self.permissions.get(SOURCE_PERMISSION)?.as_str()? {
             "file" => Some(SourceKind::File),
             "loopback" => Some(SourceKind::Loopback),
-            #[cfg(windows)]
             "https" => Some(SourceKind::Https),
             _ => None,
         }
@@ -689,7 +665,6 @@ impl Manifest {
                 return Err(fail("状态页的按钮和表单组件需要 action 能力"));
             }
         }
-        #[cfg(windows)]
         {
             let https = m.source_kind() == Some(SourceKind::Https);
             let action = m.capabilities.iter().any(|capability| capability == "action");
@@ -1313,6 +1288,13 @@ impl Package {
         }
         Ok((output, raw))
     }
+
+    // 文件拖放是 Windows 专属能力（plugin_file_drop 模块只在 Windows 编译）。
+    // Linux 上集市校验插件时无需校验该入口，直接放行。
+    #[cfg(not(windows))]
+    pub(super) fn check_file_drop_entry(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 // 后台先写好临时快照。只有界面仍接受这次结果，才替换正式记录。
@@ -1371,11 +1353,9 @@ struct Job {
     pinned_entry: Option<PinnedEntry>,
     settings_refresh: bool,
     keyboard_event: Option<String>,
-    #[cfg(windows)]
     fetch: std::sync::mpsc::Receiver<source_https::FetchState>,
     result: std::thread::JoinHandle<std::result::Result<Rendered, String>>,
 }
-#[cfg(windows)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct MarketBrowsePreferences {
@@ -1383,7 +1363,6 @@ struct MarketBrowsePreferences {
     paged: bool,
 }
 
-#[cfg(windows)]
 impl MarketBrowsePreferences {
     const FILE: &'static str = "market-browse.json";
 
@@ -1405,19 +1384,12 @@ pub struct LocalPlugins {
     jobs: BTreeMap<String, Job>,
     devtools: devtools::DevTools,
     pinned: pinned::PinnedState,
-    #[cfg(windows)]
     wireless: crate::bt::compat::Store,
-    #[cfg(windows)]
     market_catalog: Option<std::sync::Arc<market::Catalog>>,
-    #[cfg(windows)]
     official_market: market_state::OfficialMarket,
-    #[cfg(windows)]
     market_job: Option<market_state::MarketJob>,
-    #[cfg(windows)]
     market_favorites: BTreeMap<String, String>,
-    #[cfg(windows)]
     market_browse_preferences: MarketBrowsePreferences,
-    #[cfg(windows)]
     market_metrics: market_metrics::MarketMetrics,
     invalid: std::collections::BTreeSet<String>,
     dir: PathBuf,
@@ -1437,13 +1409,10 @@ pub struct LocalPlugins {
     device_use: device_use::Monitor,
     #[cfg(windows)]
     codex_watcher: super::codex_tasks::Watcher,
-    #[cfg(windows)]
     codex_snapshot: super::codex_tasks::Snapshot,
     calendar_day: String,
     next: BTreeMap<String, RefreshDeadline>,
-    #[cfg(windows)]
     source_fetch: BTreeMap<String, source_https::FetchState>,
-    #[cfg(windows)]
     source_settings_pending: std::collections::BTreeSet<String>,
     errors: BTreeMap<String, String>,
     notice: String,
@@ -1460,19 +1429,12 @@ impl LocalPlugins {
             jobs: BTreeMap::new(),
             devtools: devtools::DevTools::default(),
             pinned: pinned::PinnedState::open(&dir),
-            #[cfg(windows)]
             wireless: Default::default(),
-            #[cfg(windows)]
             market_catalog: None,
-            #[cfg(windows)]
             official_market: Default::default(),
-            #[cfg(windows)]
             market_job: None,
-            #[cfg(windows)]
             market_favorites: Default::default(),
-            #[cfg(windows)]
             market_browse_preferences: MarketBrowsePreferences::read(&dir),
-            #[cfg(windows)]
             market_metrics: market_metrics::MarketMetrics::open(&dir),
             invalid: Default::default(),
             #[cfg(feature = "sdk-material")]
@@ -1493,13 +1455,10 @@ impl LocalPlugins {
             device_use: Default::default(),
             #[cfg(windows)]
             codex_watcher: Default::default(),
-            #[cfg(windows)]
             codex_snapshot: Default::default(),
             calendar_day: String::new(),
             next: BTreeMap::new(),
-            #[cfg(windows)]
             source_fetch: BTreeMap::new(),
-            #[cfg(windows)]
             source_settings_pending: Default::default(),
             errors: BTreeMap::new(),
             notice: String::new(),
@@ -1547,10 +1506,10 @@ impl LocalPlugins {
         s.restore_pins();
         s.refresh_page_shortcuts();
         s.retain_available_appearance();
-        #[cfg(windows)]
         {
             s.restore_market_catalog();
             s.restore_official_revocations();
+            #[cfg(windows)]
             s.sync_wireless();
         }
         s
@@ -1614,6 +1573,7 @@ impl LocalPlugins {
         {
             self.cancel_market(id);
             if id == WIRELESS_PLUGIN_ID {
+                #[cfg(windows)]
                 self.sync_wireless();
             }
         }
@@ -1687,7 +1647,6 @@ impl LocalPlugins {
     pub fn activate_material(&mut self, id: Option<&str>, grant: bool) -> Result<()> {
         if let Some(id) = id {
             let mut record = self.installed(id)?;
-            #[cfg(windows)]
             if record.market_revoked {
                 return Err(fail("当前插件版本已撤回，请更新后启用"));
             }
@@ -1766,12 +1725,14 @@ impl LocalPlugins {
         self.quota.remove(id);
         self.status.remove(id);
         self.interactions.forget(id);
+        #[cfg(windows)]
+        self.device_use.forget(id);
         self.pinned.set_output(id, None);
         self.next.remove(id);
-        #[cfg(windows)]
         {
             self.source_fetch.remove(id);
             self.source_settings_pending.remove(id);
+            #[cfg(windows)]
             self.device_use.forget(id);
         }
         self.errors.remove(id);
@@ -1791,7 +1752,6 @@ impl LocalPlugins {
             origin: path.clone(),
             from_market: false,
             official_market: false,
-            #[cfg(windows)]
             presentation: None,
             values: Values::new(),
             enabled: false,
@@ -1799,13 +1759,9 @@ impl LocalPlugins {
             storage: Value::Null,
             material_granted: false,
             source_grant: None,
-            #[cfg(windows)]
             device_use_granted: false,
-            #[cfg(windows)]
             codex_tasks_granted: false,
-            #[cfg(windows)]
             source_refresh_seconds: None,
-            #[cfg(windows)]
             market_revoked: false,
             status_page_disabled: false,
             status_page_settings_hidden: false,
@@ -1839,7 +1795,6 @@ impl LocalPlugins {
     }
     pub(crate) fn enable(&mut self, id: &str, on: bool) -> Result<()> {
         let mut r = self.installed(id)?;
-        #[cfg(windows)]
         if on && r.market_revoked {
             return Err(fail("当前插件版本已撤回，请更新后启用"));
         }
@@ -1894,14 +1849,12 @@ impl LocalPlugins {
         self.records.get(id)?.source_kind()
     }
 
-    #[cfg(windows)]
     fn source_grant(&self, id: &str) -> Option<&SourceGrant> {
         self.records.get(id)?.source_grant()
     }
 
     fn save(&mut self, id: &str, v: Values) -> Result<()> {
         let mut r = self.installed(id)?;
-        #[cfg(windows)]
         let v = {
             let mut values = v;
             if let Some(seconds) = values.remove(source_https::REFRESH_FIELD) {
@@ -1925,10 +1878,8 @@ impl LocalPlugins {
         {
             return Err(fail("请检查设置格式和取值范围"));
         }
-        #[cfg(windows)]
         let keep_sources = matches!(r.source_grant(), Some(SourceGrant::HttpsSources { .. }))
             && r.network().is_some_and(|network| network.same_source_urls(&r.values, &v));
-        #[cfg(windows)]
         let interval = r.refresh_interval();
         // 重新保存置顶轮播时，解除便签内临时选择的单张常驻。
         if id == "daozai.notes" && v.get("pin_mode").is_some_and(|mode| mode == "rotate") {
@@ -1938,7 +1889,6 @@ impl LocalPlugins {
         }
         r.values = v;
         self.put(id, r)?;
-        #[cfg(windows)]
         if keep_sources {
             // 旧设置只允许回收已开始的网络读取，不再提交画面或私有存储。
             if let Some(fetch) = self.source_fetch.get_mut(id) {
@@ -1960,7 +1910,6 @@ impl LocalPlugins {
         self.forget_view(id);
         Ok(())
     }
-    #[cfg(windows)]
     fn codex_tasks_granted(&self, id: &str) -> bool {
         self.records.get(id).is_some_and(|record| {
             record.codex_tasks_granted
@@ -1968,7 +1917,6 @@ impl LocalPlugins {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn codex_live_granted(&self, id: &str) -> bool {
         self.codex_tasks_granted(id)
             && self.records.get(id).is_some_and(|record| {
@@ -2037,7 +1985,6 @@ impl LocalPlugins {
             r.enabled = false;
             r.material_granted = false;
             r.source_grant = None;
-            #[cfg(windows)]
             {
                 r.device_use_granted = false;
                 r.codex_tasks_granted = false;
@@ -2056,6 +2003,7 @@ impl LocalPlugins {
             {
                 self.cancel_market(id);
                 if id == WIRELESS_PLUGIN_ID {
+                    #[cfg(windows)]
                     self.sync_wireless();
                 }
             }
@@ -2106,10 +2054,10 @@ impl LocalPlugins {
         self.next.retain(|id, _| !belongs(id));
         self.status.retain(|id, _| !belongs(id));
         self.interactions.retain(|id| !belongs(id));
-        #[cfg(windows)]
         {
             self.source_fetch.retain(|id, _| !belongs(id));
             self.source_settings_pending.retain(|id| !belongs(id));
+            #[cfg(windows)]
             self.device_use.retain(|id| !belongs(id));
         }
         self.pinned.retain_outputs(|id| !belongs(id));
@@ -2204,7 +2152,6 @@ impl LocalPlugins {
             if stale_view && job.is_refresh {
                 continue;
             }
-            #[cfg(windows)]
             if let Ok(Rendered::Output(output, _)) = &result {
                 if let Some(task) = &output.open_codex_task {
                     let opened = if self.codex_tasks_granted(&id) {
@@ -2354,7 +2301,6 @@ impl LocalPlugins {
             .records
             .iter()
             .filter(|(id, r)| {
-                #[cfg(windows)]
                 let settings_due = self.source_settings_pending.contains(*id);
                 #[cfg(not(windows))]
                 let settings_due = false;
@@ -2376,7 +2322,6 @@ impl LocalPlugins {
             if self.jobs.len() >= 2 {
                 break;
             }
-            #[cfg(windows)]
             let cached_source = if self.source_settings_pending.contains(&id) {
                 self.records[&id].network().zip(self.source_fetch.get(&id))
                     .and_then(|(network, fetch)| network.cached_sources(fetch))
@@ -2390,7 +2335,6 @@ impl LocalPlugins {
             if reading_source && self.jobs.values().any(|job| job.reading_source) {
                 continue;
             }
-            #[cfg(windows)]
             let settings_refresh = self.source_settings_pending.remove(&id);
             #[cfg(not(windows))]
             let settings_refresh = false;
@@ -2419,9 +2363,7 @@ impl LocalPlugins {
                 .with_extension(format!("{}-{seq}.pending", std::process::id()));
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = Arc::clone(&cancelled);
-            #[cfg(windows)]
             let (send_fetch, fetch_report) = std::sync::mpsc::channel();
-            #[cfg(windows)]
             let mut fetch = self.source_fetch.get(&id).cloned().unwrap_or_default();
             #[cfg(windows)]
             if settings_refresh && cached_source.is_none() {
@@ -2430,7 +2372,6 @@ impl LocalPlugins {
                 }
             }
             let script_logs = self.devtools.logs.clone();
-            #[cfg(windows)]
             let codex = self.codex_tasks_granted(&id).then(|| self.codex_snapshot.clone());
             let input_state = r.package.as_ref().filter(|pkg| pkg.manifest.has_capability("input.state"))
                 .and(self.input_state.as_ref()).cloned();
@@ -2520,7 +2461,6 @@ impl LocalPlugins {
                         pinned_entry,
                         settings_refresh,
                         keyboard_event,
-                        #[cfg(windows)]
                         fetch: fetch_report,
                         result,
                     });
@@ -2559,6 +2499,7 @@ impl LocalPlugins {
                 job.cancelled.store(true, Ordering::Release);
             }
             self.next.remove(&id);
+            #[cfg(windows)]
             #[cfg(windows)]
             self.device_use.forget(&id);
         }
@@ -2637,7 +2578,6 @@ impl LocalPlugins {
         Some((suffix, color))
     }
 
-    #[cfg(windows)]
     pub(crate) fn source_attribution(
         &self,
         id: &str,

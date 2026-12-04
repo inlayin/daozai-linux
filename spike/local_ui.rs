@@ -1,4 +1,3 @@
-#[cfg(windows)]
 use super::market_state::{MarketStatus, MarketView};
 use super::*;
 use crate::{
@@ -11,19 +10,14 @@ use crate::{
     theme::{self, W},
 };
 use eframe::egui::{self, Color32};
-#[cfg(windows)]
 use std::sync::Arc;
 
-#[cfg(windows)]
 #[path = "market_browse_model.rs"]
 mod market_browse_model;
-#[cfg(windows)]
 #[path = "market_browse_ui.rs"]
 mod market_browse_ui;
-#[cfg(windows)]
 #[path = "plugin_author_ui.rs"]
 mod plugin_author_ui;
-#[cfg(windows)]
 #[path = "plugin_guide_ui.rs"]
 mod plugin_guide_ui;
 #[path = "plugin_feedback_ui.rs"]
@@ -327,7 +321,6 @@ fn warn_color(ui: &egui::Ui) -> Color32 {
     )
 }
 
-#[cfg(windows)]
 fn ok_color(ui: &egui::Ui) -> Color32 {
     color(
         ui.ctx(),
@@ -377,7 +370,6 @@ fn paint_tag(
 }
 
 /// 最多显示 `rows` 行的说明文字，固定占满这些行的高度，同一排卡片底部对齐。
-#[cfg(windows)]
 fn clamped_text(ui: &mut egui::Ui, text: &str, size: f32, rows: usize, tint: Color32) {
     let width = ui.available_width();
     let mut job = egui::text::LayoutJob::simple(
@@ -621,7 +613,6 @@ fn path_button(ui: &mut egui::Ui, text: &str, warn: bool, tip: &str) -> bool {
     response.on_hover_text(tip).clicked()
 }
 
-#[cfg(windows)]
 fn market_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(Color32::WHITE))
         .fill(plugin_accent(ui))
@@ -666,7 +657,6 @@ fn option_card(ui: &mut egui::Ui, title: &str, detail: &str, danger: bool) -> bo
     response.clicked()
 }
 
-#[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PluginPage {
     Market(MarketView),
@@ -1120,7 +1110,6 @@ impl LocalPlugins {
             .collect()
     }
 
-    #[cfg(windows)]
     fn current_page(&self, ui: &egui::Ui, nothing_installed: bool) -> PluginPage {
         ui.data(|data| data.get_temp::<PluginPage>(egui::Id::new("settings-plugins-market")))
             .unwrap_or(if nothing_installed && self.invalid.is_empty() {
@@ -1130,7 +1119,6 @@ impl LocalPlugins {
             })
     }
 
-    #[cfg(windows)]
     pub(crate) fn sidebar_market_listings(&mut self, ui: &egui::Ui, response: &egui::Response) -> bool {
         let entries: Vec<_> = self.unread_market_listings().collect();
         if entries.is_empty() {
@@ -1212,7 +1200,6 @@ impl LocalPlugins {
 
     /// 标题行右侧的「集市 / 已安装」切换条。已安装后面跟弱化的数量，有可更新的插件时带紫点。
     pub fn header_tabs(&mut self, ui: &mut egui::Ui) {
-        #[cfg(windows)]
         {
             let ids = self.visible_ids();
             let key = egui::Id::new("settings-plugins-market");
@@ -1244,8 +1231,6 @@ impl LocalPlugins {
                 ui.data_mut(|data| data.insert_temp(key, page));
             }
         }
-        #[cfg(not(windows))]
-        let _ = ui;
     }
 
     /// 设置 → 插件。顶部「集市 / 已安装」两段切换；已安装按设置归属分组，
@@ -1260,9 +1245,7 @@ impl LocalPlugins {
     ) -> Option<SettingsNavigation> {
         let mut jump = None;
         let ids = self.visible_ids();
-        #[cfg(windows)]
         let page_id = egui::Id::new("settings-plugins-market");
-        #[cfg(windows)]
         let page = {
             let was_busy = self.market_busy();
             self.poll_market();
@@ -1283,7 +1266,6 @@ impl LocalPlugins {
             settings_hint(ui, &self.notice);
             ui.add_space(4.0);
         }
-        #[cfg(windows)]
         if let PluginPage::Market(view) = page {
             match self.market(ui, view) {
                 market_browse_ui::MarketNav::Stay => {}
@@ -1303,6 +1285,7 @@ impl LocalPlugins {
             }
             // 教程里的「从模板创建」「打开开发者工具」在集市页直接弹出，盖在教程上面。
             self.guide_drawer(ui);
+            #[cfg(windows)]
             if self.developer_dialog(ui) {
                 ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(MarketView::Local)));
             }
@@ -1403,6 +1386,7 @@ impl LocalPlugins {
                         .color(muted_color(ui)),
                 );
             });
+            #[cfg(windows)]
             if self.developer_dialog(ui) {
                 ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(MarketView::Local)));
             }

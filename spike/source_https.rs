@@ -889,28 +889,56 @@ pub(super) fn secret_key(plugin_id: &str, slot: &str) -> String {
     if slot.is_empty() { plugin_id.to_owned() } else { format!("{plugin_id}:{slot}") }
 }
 
+// Windows 凭据管理器；Linux/macOS 复用项目的 0600 用户目录凭据存储
+// （与邮件/日历一致），避免引入 keyring 的平台后端依赖。
+#[cfg(windows)]
 fn keyring_entry(id: &str) -> io::Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, id).map_err(|_| io::Error::other("无法访问 Windows 凭据管理器"))
 }
 
 pub(super) fn load_secret(id: &str) -> io::Result<Option<String>> {
-    match keyring_entry(id)?.get_password() {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err(io::Error::other("无法读取数据源密钥")),
+    #[cfg(windows)]
+    {
+        match keyring_entry(id)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(io::Error::other("无法读取数据源密钥")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match crate::secrets_store::load(SERVICE, id) {
+            Ok(value) => Ok(Some(value)),
+            Err(_) => Ok(None),
+        }
     }
 }
 
 pub(super) fn save_secret(id: &str, secret: &str) -> io::Result<()> {
-    keyring_entry(id)?
-        .set_password(secret)
-        .map_err(|_| io::Error::other("无法保存数据源密钥"))
+    #[cfg(windows)]
+    {
+        keyring_entry(id)?
+            .set_password(secret)
+            .map_err(|_| io::Error::other("无法保存数据源密钥"))
+    }
+    #[cfg(not(windows))]
+    {
+        crate::secrets_store::save(SERVICE, id, secret).map_err(io::Error::other)
+    }
 }
 
 pub(super) fn delete_secret(id: &str) -> io::Result<()> {
-    match keyring_entry(id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err(io::Error::other("无法删除数据源密钥")),
+    #[cfg(windows)]
+    {
+        match keyring_entry(id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(io::Error::other("无法删除数据源密钥")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        crate::secrets_store::delete(SERVICE, id);
+        Ok(())
     }
 }
 

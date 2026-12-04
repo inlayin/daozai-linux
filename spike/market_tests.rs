@@ -624,6 +624,7 @@ impl LocalPlugins {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn market_installs_wireless_compatibility_as_a_resource_package() -> Result<()> {
     use super::super::market_state::MarketStatus;
