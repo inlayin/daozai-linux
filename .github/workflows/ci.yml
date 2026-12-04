@@ -86,7 +86,10 @@ jobs:
           ./tests/update_installer.ps1
           exit 0
   linux:
-    runs-on: ubuntu-latest
+    # 用 22.04（glibc 2.35）构建：产物要求 glibc <= 2.35，向下兼容 Deepin 25
+    # 等发行版。24.04 的 glibc 2.39 会编出在 Deepin 上起不来的包
+    # （version GLIBC_2.39 not found）。release job 不构建二进制，无需跟随。
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: 安装 Rust stable
