@@ -28,8 +28,10 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 if [ "$skip_build" -eq 0 ]; then
     echo "==> 构建 release"
+    # sdk-js 门控着设置里的「插件」页与本地插件/集市逻辑，必须带上，
+    # 否则打出来的包整个插件功能是空的（sdk-material 是 Windows DirectX 专属，不加）。
     CARGO_HOME=${CARGO_HOME:-$HOME/.cargo-vendor} PATH=${PATH:-/usr/local/bin:/usr/bin:/bin} \
-        cargo build --offline --release --bin daozai
+        cargo build --offline --release --features sdk-js --bin daozai
 fi
 [ -x target/release/daozai ] || { echo "缺少 target/release/daozai，请先构建" >&2; exit 1; }
 

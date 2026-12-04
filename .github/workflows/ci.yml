@@ -113,7 +113,9 @@ jobs:
         # 脚本自带的构建走离线源，那是本机的 vendor 布局；CI 上联网拉
         # crates.io，所以构建放在外面，脚本只负责出包。
         run: |
-          cargo +stable build --locked --release --bin daozai
+          # 必须带 sdk-js：设置页「插件」入口与本地插件/集市逻辑都受它门控，
+          # 不带则 Linux 包里插件功能整个缺失（sdk-material 是 Windows 专属，不加）。
+          cargo +stable build --locked --release --features sdk-js --bin daozai
           ./scripts/package-linux.sh --skip-build
       - name: 校验包内二进制与构建产物一致
         run: |
