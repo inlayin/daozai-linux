@@ -1,29 +1,47 @@
 <div align="center">
 
-<img src="assets/daozai-logo.png" width="112" alt="岛仔" />
+<img src="assets/daozai-logo.png" width="112" alt="岛仔 Linux 版" />
 
-# 岛仔 · Daozai
+# 岛仔 Linux 版 · Daozai for Linux
 
 **一座小岛，装下桌面日常。**
 
-Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系统性能、蓝牙电量和 AI 额度。
+基于 [Renly1994/xiaotang-daozai](https://github.com/Renly1994/xiaotang-daozai) 的 Linux 适配版，抬眼就能看消息、歌词、日程、天气、系统性能、蓝牙电量和 AI 额度。
 
-[![最新版本](https://img.shields.io/github/v/release/Renly1994/xiaotang-daozai?color=7955b8&label=最新版本)](https://github.com/Renly1994/xiaotang-daozai/releases/latest)
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)](#下载安装)
+[![最新版本（上游）](https://img.shields.io/github/v/release/Renly1994/xiaotang-daozai?color=7955b8&label=最新版本)](https://github.com/Renly1994/xiaotang-daozai/releases/latest)
+[![Linux 适配版](https://img.shields.io/badge/Linux-deepin%2025%20%2F%20X11-34a853)](#下载安装)
+[![基于 xiaotang-daozai](https://img.shields.io/badge/基于-Renly1994%2Fxiaotang--daoZai-7955b8)](https://github.com/Renly1994/xiaotang-daozai)
 [![开源许可](https://img.shields.io/badge/License-MIT-3cbf91)](LICENSE)
 [![Rust 与 egui](https://img.shields.io/badge/Rust-egui-8b6ca8)](#从源码构建与参与开发)
 
-**[下载 Windows 版](https://github.com/Renly1994/xiaotang-daozai/releases/latest)** · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/Renly1994/xiaotang-daozai/issues)
+**[Linux 安装说明](docs/LINUX.md)** · [下载 Windows 原版](https://github.com/Renly1994/xiaotang-daozai/releases/latest) · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/Renly1994/xiaotang-daozai/issues)
 
 </div>
 
-岛仔是一款开源的 Windows 桌面小工具。平时收起在屏幕边缘，鼠标靠近就展开；切歌、看日程、复制验证码、记一条待办，都能顺手完成。小岛里的伙伴会眨眼、打盹、喝水，也会跟着音乐唱歌。
+> [!IMPORTANT]
+> **本项目是 [Renly1994/xiaotang-daozai](https://github.com/Renly1994/xiaotang-daozai) 的 Linux 适配版（Linux 移植版 / Daozai for Linux / xiaotang-daozai Linux）。**
+>
+> 上游原项目面向 Windows；本仓库沿用同一份 Rust + egui 代码，专注 Linux 下的编译、运行与打包，已在 deepin 25 / X11 实测。功能对照与已知缺口见 [Linux 说明](docs/LINUX.md)；需要 Windows 安装包请前往 [上游发布页](https://github.com/Renly1994/xiaotang-daozai/releases/latest)。
+
+## 关于本项目：岛仔 Linux 适配版
+
+| 项目 | 说明 |
+| --- | --- |
+| 上游原项目 | [Renly1994/xiaotang-daozai](https://github.com/Renly1994/xiaotang-daozai) —— Windows 版岛仔，Rust + egui 桌面信息岛 |
+| 本仓库 | `inlayin/daozhi-linux` —— 岛仔 Linux 版 / Daozai for Linux，由同一份代码适配 Linux |
+| 运行验证 | deepin 25，X11 会话（Wayland 优先走 XWayland），双屏实测通过 |
+| 安装包 | `scripts/package-linux.sh` 产出 `.deb` 与 `.tar.gz`，安装步骤见 [Linux 说明](docs/LINUX.md) |
+| 问题反馈 | 移植相关问题在本仓库；通用功能问题见 [上游 Issues](https://github.com/Renly1994/xiaotang-daozai/issues) |
+
+本仓库是社区维护的 Linux 移植版，不是上游官方仓库；Windows 原版的功能与发布以上游项目为准。
+
+岛仔是一款开源的桌面小工具。平时收起在屏幕边缘，鼠标靠近就展开；切歌、看日程、复制验证码、记一条待办，都能顺手完成。小岛里的伙伴会眨眼、打盹、喝水，也会跟着音乐唱歌。
 
 你可以选刘海或胶囊，放在屏幕顶部、底部、左侧或右侧，只保留自己需要的功能。岛仔使用 Rust 和 egui 构建，不依赖 Electron。
 
 ## 星标增长曲线
 
-横轴是日期，纵轴是 GitHub 累计星标数。点击图表可以打开 Star History 查看。
+横轴是日期，纵轴是上游项目 GitHub 累计星标数。点击图表可以打开 Star History 查看。
 
 <a href="https://www.star-history.com/?repos=Renly1994%2Fxiaotang-daozai&amp;type=date">
   <picture>
@@ -174,7 +192,7 @@ Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系
 
 ## 下载安装
 
-前往 **[最新正式版](https://github.com/Renly1994/xiaotang-daozai/releases/latest)**，按使用习惯选择：
+前往 **[上游最新正式版（Windows）](https://github.com/Renly1994/xiaotang-daozai/releases/latest)**，按使用习惯选择：
 
 | 下载文件 | 使用方式 |
 | --- | --- |
@@ -188,7 +206,9 @@ Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系
 
 自动更新提示集中在启动时，稍晚查到的版本可在「关于」查看。需要反馈问题时，可以从设置、开始菜单或免安装包使用「收集岛仔诊断」，直接生成 ZIP 文件。
 
-**系统**：Windows 10／11 x64。默认使用 OpenGL，初始化失败时自动尝试 Direct3D 12。Windows 11 已进行本机实测，Windows 10、不同显卡及多屏组合仍需更多反馈。Linux 版已能用同一份代码编译运行（deepin 25 / X11 实测），安装包用 `scripts/package-linux.sh` 自行构建，功能对照与已知缺口见 [Linux 说明](docs/LINUX.md)。暂不提供 macOS 与 ARM64 成品包。
+**系统**：Windows 10／11 x64（上游原版）。默认使用 OpenGL，初始化失败时自动尝试 Direct3D 12。Windows 11 已进行本机实测，Windows 10、不同显卡及多屏组合仍需更多反馈。
+
+**Linux 版（本仓库）**：从同一份代码编译，deepin 25 / X11 会话实测通过，Wayland 优先走 XWayland。执行 `scripts/package-linux.sh` 生成 `daozai_<版本>_amd64.deb` 或 `daozai-<版本>-linux-x86_64.tar.gz`，也可按 [Linux 说明](docs/LINUX.md) 手动构建。暂不提供 macOS 与 ARM64 成品包。
 
 当前程序未做商业代码签名，Windows 可能提示未知发布者；请核对仓库来源与文件校验值。更多操作见 [使用指南](docs/USAGE.md)。
 
