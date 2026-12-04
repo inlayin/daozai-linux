@@ -336,7 +336,7 @@ mod tests {
     #[test]
     #[ignore="按需读取本机已连接设备，等待两个来源返回"]
     fn bluetooth_live_sources(){
-        let service=crate::bt::spawn(compat::Store::default());let start=std::time::Instant::now();let mut snapshots=0;
+        let service=crate::bt::spawn(compat::Store::default(),||{});let start=std::time::Instant::now();let mut snapshots=0;
         while start.elapsed()<std::time::Duration::from_secs(20){
             if let Ok(devices)=service.rx.recv_timeout(std::time::Duration::from_secs(1)){
                 snapshots+=1;

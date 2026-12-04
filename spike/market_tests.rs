@@ -845,7 +845,7 @@ fn market_listings_only_notify_for_new_official_plugin_ids() -> Result<()> {
     click(&ctx, "上新", &mut sidebar);
     assert!(!has_text(&frame(&ctx, vec![], &mut sidebar), "上新"));
     let market = frame(&ctx, vec![], |ui| {
-        host.manage(ui, true, true, true, #[cfg(feature = "sdk-material")] None);
+        host.manage(ui, true, true, true, #[cfg(all(windows, feature = "sdk-material"))] None);
     });
     assert!(has_text(&market, "发布时间"));
     drop(host);

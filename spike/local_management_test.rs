@@ -283,7 +283,7 @@ fn storage_limit_error_is_visible_in_local_plugin_details() -> Result<()> {
             true,
             true,
             true,
-            #[cfg(feature = "sdk-material")]
+            #[cfg(all(windows, feature = "sdk-material"))]
             None,
         );
     };
@@ -1100,7 +1100,7 @@ fn official_market_only_requests_uncached_data_or_explicit_refresh() -> Result<(
             true,
             true,
             true,
-            #[cfg(feature = "sdk-material")]
+            #[cfg(all(windows, feature = "sdk-material"))]
             None,
         );
     };
@@ -1380,7 +1380,7 @@ fn market_shows_one_installable_online_channel_and_optional_local_catalog() -> R
             true,
             true,
             true,
-            #[cfg(feature = "sdk-material")]
+            #[cfg(all(windows, feature = "sdk-material"))]
             None,
         );
     };
@@ -1456,7 +1456,7 @@ fn market_channel_toolbar_keeps_categories_clickable_at_narrow_width() -> Result
             true,
             true,
             true,
-            #[cfg(feature = "sdk-material")]
+            #[cfg(all(windows, feature = "sdk-material"))]
             None,
         );
     };
@@ -1630,7 +1630,7 @@ fn guide_opens_from_the_market_copies_a_prompt_and_stacks_the_template_form() {
             true,
             true,
             true,
-            #[cfg(feature = "sdk-material")]
+            #[cfg(all(windows, feature = "sdk-material"))]
             None,
         );
     };
