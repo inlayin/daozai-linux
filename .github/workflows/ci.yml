@@ -5,6 +5,8 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  # push 触发失灵时的兜底：可在 Actions 页面或用 API 手动点火
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
