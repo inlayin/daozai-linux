@@ -94,7 +94,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: 安装 Rust stable
         run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@v2
+      # 不用 rust-cache：ring/zstd/quickjs 等 C FFI 产物绑定构建机的
+      # glibc 版本，而缓存 key 只按 runner.os 区分（22.04 与 24.04 同为
+      # Linux）。换基线后会恢复到 24.04 编出的 quickjs.o，它引用
+      # __isoc23_strtol（glibc 2.38+），在 22.04 的 glibc 2.35 上链接失败。
+      # 全量编译换取干净、可复现的产物。
       - name: 安装打包依赖
         # package-linux.sh 只额外要 ImageMagick 的 convert 生成图标，
         # dpkg-deb 是系统自带的。
